@@ -1,0 +1,9 @@
+bin/
+obj/
+artifacts/
+.vs/
+*.user
+local-settings.json
+src/CodexModeSwitcher/EmbeddedAuth.json
+*auth*.json
+
