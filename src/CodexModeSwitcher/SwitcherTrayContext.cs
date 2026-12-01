@@ -343,14 +343,20 @@ internal sealed class SwitcherTrayContext : ApplicationContext
 
         var codexHome = CodexConfigService.ResolveCodexHome(_codexHomeOverride);
         var minEventUtc = _lastModeOrAccountSwitchUtc;
+        var accountKey = _status?.Account.SelectedAccountKey ?? _settings.SelectedChatGptAccountKey;
         var rolloutQuota = await Task.Run(() => CodexQuotaService.TryReadLatestQuotaFromRollouts(codexHome, minEventUtc));
-        if (rolloutQuota is null || Volatile.Read(ref _disposed) != 0)
+        if (rolloutQuota is null || Volatile.Read(ref _disposed) != 0
+            || _isSwitching || minEventUtc != _lastModeOrAccountSwitchUtc
+            || accountKey != (_status?.Account.SelectedAccountKey ?? _settings.SelectedChatGptAccountKey))
         {
             return;
         }
 
-        var accountKey = _status?.Account.SelectedAccountKey ?? _settings.SelectedChatGptAccountKey;
-        CodexQuotaService.UpdateCachedQuota(accountKey, rolloutQuota);
+        rolloutQuota = CodexQuotaService.UpdateCachedQuota(accountKey, rolloutQuota);
+        if (_status?.ActiveQuota?.SampledAtUtc >= rolloutQuota.SampledAtUtc)
+        {
+            return;
+        }
 
         if (_status is not null)
         {
@@ -380,7 +386,7 @@ internal sealed class SwitcherTrayContext : ApplicationContext
         }
 
         _isSwitching = true;
-        SyncUiFromStatus("检测到 5h 额度耗尽，正在自动切换可用账号或网关…");
+        SyncUiFromStatus("检测到账号额度受限，正在查找可用账号或网关…");
 
         try
         {
@@ -403,7 +409,7 @@ internal sealed class SwitcherTrayContext : ApplicationContext
                 _lastModeOrAccountSwitchUtc = DateTime.UtcNow;
                 _lastLiveQuotaProbeUtc = DateTime.UtcNow;
                 SyncUiFromStatus(failover.Message);
-                _trayIcon.ShowBalloonTip(4500, "5h 额度耗尽 · 已自动切换", failover.Message, ToolTipIcon.Info);
+                _trayIcon.ShowBalloonTip(4500, "账号额度受限 · 已自动切换", failover.Message, ToolTipIcon.Info);
 
                 if (failover.SwitchedToMode == CodexModeKind.CustomGateway)
                 {
@@ -413,7 +419,7 @@ internal sealed class SwitcherTrayContext : ApplicationContext
             else if (failover.Triggered)
             {
                 SyncUiFromStatus(failover.Message);
-                _trayIcon.ShowBalloonTip(4500, "5h 额度已耗尽", failover.Message, ToolTipIcon.Warning);
+                _trayIcon.ShowBalloonTip(4500, "账号额度受限", failover.Message, ToolTipIcon.Warning);
             }
             else
             {
@@ -572,7 +578,7 @@ internal sealed class SwitcherTrayContext : ApplicationContext
                 if (snap is not null)
                 {
                     Interlocked.Increment(ref checkedCount);
-                    if (!snap.IsQuotaExhausted)
+                    if (!snap.IsQuotaExhausted && snap.EffectiveFiveHourRemainingPercent is > 0)
                     {
                         Interlocked.Increment(ref availableCount);
                     }
@@ -686,9 +692,16 @@ internal sealed class SwitcherTrayContext : ApplicationContext
                 minEventUtc,
                 _cts.Token));
 
-            if (Volatile.Read(ref _disposed) != 0)
+            if (Volatile.Read(ref _disposed) != 0 || minEventUtc != _lastModeOrAccountSwitchUtc)
             {
                 return;
+            }
+
+            var cachedQuota = CodexQuotaService.GetCachedQuota(report.Account.SelectedAccountKey);
+            if (cachedQuota is not null
+                && (report.ActiveQuota is null || cachedQuota.SampledAtUtc > report.ActiveQuota.SampledAtUtc))
+            {
+                report = report with { ActiveQuota = cachedQuota };
             }
 
             _status = report;

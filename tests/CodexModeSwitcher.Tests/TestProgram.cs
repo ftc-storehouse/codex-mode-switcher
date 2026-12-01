@@ -79,6 +79,9 @@ internal static class TestProgram
         Run("CLI --toggle 往返隔离与恢复", CliToggleRoundTrip);
         Run("CLI --switch 未知网关返回码 1", CliSwitchUnknownReturnsError);
         Run("额度解析：JSONL 与 app-server 5h/周额度及窗口重置判定", QuotaParsingFromRolloutAndAppServer);
+        Run("额度解析：会话日志的空限额字段和普通文本不会误报 0%", RolloutQuotaIgnoresUnrelatedLimitMarkers);
+        Run("额度来源：跳过没有额度的新会话，缓存保留较新的结果", QuotaUsesLatestAvailableSample);
+        Run("额度解析：按窗口时长和账号额度桶识别 5h 与周额度", QuotaRequiresTheAccountWindow);
         Run("额度耗尽自动切换：优先切到剩余 5h 额度最高的保存账号", AutoFailoverSwitchesToHighestQuotaAccount);
         Run("额度耗尽自动切换：所有账号均无额度时自动回退可用网关", AutoFailoverFallsBackToCustomGatewayWhenAllAccountsExhausted);
         Run("CLI --check-quota-failover：检测到 0% 自动切回网关", CliCheckQuotaFailoverSwitchesToGateway);
@@ -480,6 +483,98 @@ internal static class TestProgram
         File.WriteAllText(rolloutFile, lines, new UTF8Encoding(false));
         var fileSnap = CodexQuotaService.TryParseLatestQuotaFromRolloutFile(rolloutFile);
         Assert(fileSnap is not null && fileSnap.IsQuotaExhausted, "出现 usage_limit_reached 报错行时应立即判定耗尽");
+        AssertEq(52.0, fileSnap!.EffectiveFiveHourRemainingPercent);
+    }
+
+    private static void RolloutQuotaIgnoresUnrelatedLimitMarkers()
+    {
+        using var env = new TestEnv(null);
+        var rolloutFile = Path.Combine(env.Root, "rollout.jsonl");
+        var now = DateTime.UtcNow;
+        var sample = $$$$$"""
+            {"timestamp":"{{{{{now:O}}}}}","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":42,"window_minutes":300},"rate_limit_reached_type":null}}}
+            """;
+        var chat = $$$$$"""
+            {"timestamp":"{{{{{now.AddSeconds(1):O}}}}}","type":"event_msg","payload":{"type":"user_message","message":"usage_limit_reached"}}
+            """;
+        var throttling = $$$$$"""
+            {"timestamp":"{{{{{now.AddSeconds(2):O}}}}}","type":"event_msg","payload":{"type":"error","message":"rate_limit_reached: Too many requests"}}
+            """;
+        var modelQuota = $$$$$"""
+            {"timestamp":"{{{{{now.AddSeconds(3):O}}}}}","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"premium","primary":{"used_percent":100,"window_minutes":300}}}}
+            """;
+        File.WriteAllText(rolloutFile, sample + "\n");
+        var quota = CodexQuotaService.TryParseLatestQuotaFromRolloutFile(rolloutFile);
+        AssertEq(58.0, quota?.EffectiveFiveHourRemainingPercent);
+        File.AppendAllLines(rolloutFile, [chat, throttling, modelQuota]);
+        quota = CodexQuotaService.TryParseLatestQuotaFromRolloutFile(rolloutFile);
+        AssertEq(58.0, quota?.EffectiveFiveHourRemainingPercent);
+        Assert(quota?.IsQuotaExhausted == false, "普通文本、限流及模型额度均不应触发账号切换");
+        Assert(!CodexQuotaService.TryParseRolloutRateLimitsLine(
+            sample.Replace(now.ToString("O"), "invalid"), now, out _), "缺少有效时间的日志不能归给切换后的账号");
+
+        File.WriteAllText(rolloutFile, $$"""
+            {"timestamp":"{{now:O}}","type":"event_msg","payload":{"type":"error","codex_error_info":"usage_limit_exceeded"} }
+            """);
+        quota = CodexQuotaService.TryParseLatestQuotaFromRolloutFile(rolloutFile);
+        Assert(quota?.IsQuotaExhausted == true, "结构化的使用额度错误应识别为已限制");
+        AssertEq<double?>(null, quota?.EffectiveFiveHourRemainingPercent);
+    }
+
+    private static void QuotaUsesLatestAvailableSample()
+    {
+        using var env = new TestEnv(null);
+        var now = DateTime.UtcNow;
+        var dir = Path.Combine(env.CodexHome, "sessions", now.ToString("yyyy"), now.ToString("MM"), now.ToString("dd"));
+        Directory.CreateDirectory(dir);
+        var existing = Path.Combine(dir, "rollout-existing.jsonl");
+        File.WriteAllText(existing, $$$$$"""
+            {"timestamp":"{{{{{now.AddSeconds(-3):O}}}}}","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":42,"window_minutes":300}}}}
+            """);
+        File.SetLastWriteTimeUtc(existing, now.AddSeconds(-2));
+        var newChat = Path.Combine(dir, "rollout-new.jsonl");
+        File.WriteAllText(newChat, "{}");
+        File.SetLastWriteTimeUtc(newChat, now);
+        var quota = CodexQuotaService.TryReadLatestQuotaFromRollouts(env.CodexHome, now.AddSeconds(-5));
+        AssertEq(58.0, quota?.EffectiveFiveHourRemainingPercent);
+        Assert(CodexQuotaService.TryReadLatestQuotaFromRollouts(env.CodexHome, now) is null, "换账号后应忽略旧日志");
+
+        var key = Guid.NewGuid().ToString("N");
+        var live = quota! with { FiveHourUsedPercent = 20, SampledAtUtc = now };
+        CodexQuotaService.UpdateCachedQuota(key, live);
+        CodexQuotaService.UpdateCachedQuota(key, quota);
+        AssertEq(live, CodexQuotaService.GetCachedQuota(key));
+    }
+
+    private static void QuotaRequiresTheAccountWindow()
+    {
+        const string swappedWindows = """
+            {"id":2,"result":{"rateLimitsByLimitId":{"codex":{"primary":{"usedPercent":100,"windowDurationMins":10080,"resetsAt":null},"secondary":{"usedPercent":32,"windowDurationMins":300,"resetsAt":null}}}}}
+            """;
+        Assert(CodexQuotaService.TryParseAppServerRateLimitsResponse(swappedWindows, out var quota), "两个真实窗口应可解析");
+        AssertEq(68.0, quota?.EffectiveFiveHourRemainingPercent);
+        AssertEq(0.0, quota?.EffectiveWeeklyRemainingPercent);
+        Assert(quota?.IsQuotaExhausted == true, "周额度耗尽仍应支持自动切换");
+
+        const string weeklyOnly = """
+            {"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":100,"windowDurationMins":10080}}}}
+            """;
+        Assert(CodexQuotaService.TryParseAppServerRateLimitsResponse(weeklyOnly, out quota), "只有周额度时仍应展示已知数据");
+        AssertEq<double?>(null, quota?.EffectiveFiveHourRemainingPercent);
+        AssertEq(0.0, quota?.EffectiveWeeklyRemainingPercent);
+        AssertEq("5h 未知", quota?.FormatCompactBadgeSuffix());
+
+        const string otherBucket = """
+            {"id":2,"result":{"rateLimits":{"limitId":"premium","primary":{"usedPercent":100,"windowDurationMins":300}}}}
+            """;
+        Assert(!CodexQuotaService.TryParseAppServerRateLimitsResponse(otherBucket, out _), "模型专属额度不能替代账号额度");
+
+        const string almostExhausted = """
+            {"id":2,"result":{"rateLimits":{"primary":{"usedPercent":99.9,"windowDurationMins":300}}}}
+            """;
+        Assert(CodexQuotaService.TryParseAppServerRateLimitsResponse(almostExhausted, out quota), "应保留小数精度");
+        AssertEq("5h <1%", quota?.FormatCompactBadgeSuffix());
+        Assert(quota?.IsQuotaExhausted == false, "不足 1% 时仍有额度");
     }
 
     private static void AutoFailoverSwitchesToHighestQuotaAccount()

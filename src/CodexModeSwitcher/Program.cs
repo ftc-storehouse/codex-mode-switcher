@@ -71,7 +71,7 @@ internal static class Program
             writer.WriteLine("  CodexModeSwitcher.exe --switch chatgpt        切换到 ChatGPT 登录账号模式（自动退出 cc-switch 并彻底隔离网关）");
             writer.WriteLine("  CodexModeSwitcher.exe --switch <provider-id>  切换到指定自定义网关 (如 custom / company-gw)");
             writer.WriteLine("  CodexModeSwitcher.exe --toggle                在 ChatGPT 账号与默认网关间翻转");
-            writer.WriteLine("  CodexModeSwitcher.exe --check-quota-failover  检测当前账号 5h 额度，为 0 时自动切换到可用账号或网关");
+            writer.WriteLine("  CodexModeSwitcher.exe --check-quota-failover  检测当前账号额度，受限时自动切换到可用账号或网关");
             writer.WriteLine("  CodexModeSwitcher.exe --import-auth <file>    导入新账号 auth.json 到多账号列表");
             writer.WriteLine("  CodexModeSwitcher.exe --repair-sessions       解锁所有旧对话并清理跨账号加密块");
             return 0;
@@ -207,8 +207,8 @@ internal static class Program
                 },
                 quota = report.ActiveQuota is null ? null : new
                 {
-                    fiveHourRemainingPercent = Math.Round(report.ActiveQuota.EffectiveFiveHourRemainingPercent, 1),
-                    fiveHourUsedPercent = Math.Round(report.ActiveQuota.FiveHourUsedPercent, 1),
+                    fiveHourRemainingPercent = report.ActiveQuota.EffectiveFiveHourRemainingPercent,
+                    fiveHourUsedPercent = report.ActiveQuota.FiveHourUsedPercent,
                     fiveHourResetsAtUnix = report.ActiveQuota.FiveHourResetsAtUnix,
                     weeklyRemainingPercent = report.ActiveQuota.EffectiveWeeklyRemainingPercent.HasValue
                         ? Math.Round(report.ActiveQuota.EffectiveWeeklyRemainingPercent.Value, 1)

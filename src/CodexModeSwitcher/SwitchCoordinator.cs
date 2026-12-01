@@ -88,8 +88,7 @@ internal static class SwitchCoordinator
             if (rolloutQuota is not null
                 && (activeQuota is null || rolloutQuota.SampledAtUtc >= activeQuota.SampledAtUtc))
             {
-                activeQuota = rolloutQuota;
-                CodexQuotaService.UpdateCachedQuota(account.SelectedAccountKey, rolloutQuota);
+                activeQuota = CodexQuotaService.UpdateCachedQuota(account.SelectedAccountKey, rolloutQuota);
             }
 
             if (probeQuotaLive)
@@ -98,8 +97,7 @@ internal static class SwitchCoordinator
                     .ConfigureAwait(false);
                 if (liveQuota is not null)
                 {
-                    activeQuota = liveQuota;
-                    CodexQuotaService.UpdateCachedQuota(account.SelectedAccountKey, liveQuota);
+                    activeQuota = CodexQuotaService.UpdateCachedQuota(account.SelectedAccountKey, liveQuota);
                 }
             }
         }
@@ -200,8 +198,10 @@ internal static class SwitchCoordinator
         {
             var okStatus = await QueryStatusAsync(settings, codexHome, appDataOverride, probeNetwork: false, cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
-            var remText = activeQuota is not null ? activeQuota.FormatDetailedSummary() : "额度未知";
-            return new QuotaFailoverResult(false, false, null, null, $"当前账号额度充足 ({remText})。", okStatus);
+            var message = activeQuota?.EffectiveFiveHourRemainingPercent is > 0
+                ? $"当前账号额度可用（{activeQuota.FormatDetailedSummary()}）。"
+                : "当前账号的 5h 额度未知。";
+            return new QuotaFailoverResult(false, false, null, null, message, okStatus);
         }
 
         // Current account's 5-hour (or weekly) quota IS exhausted (0%)!
@@ -223,7 +223,7 @@ internal static class SwitchCoordinator
             }
 
             var candidateQuota = await prober(candidate.AccountKey, cancellationToken).ConfigureAwait(false);
-            if (candidateQuota is null || candidateQuota.IsQuotaExhausted || candidateQuota.EffectiveFiveHourRemainingPercent <= 0.001)
+            if (candidateQuota is null || candidateQuota.IsQuotaExhausted || candidateQuota.EffectiveFiveHourRemainingPercent is not > 0)
             {
                 continue;
             }
@@ -256,7 +256,7 @@ internal static class SwitchCoordinator
 
                 if (sw.Success)
                 {
-                    var msg = $"检测到原账号 5h 额度已耗尽，已自动切换到账号 {bestCandidate.DisplayLabel}（5h 剩余 {bestCandidateQuota.EffectiveFiveHourRemainingPercent:0}%）。";
+                    var msg = $"原账号额度受限，已自动切换到账号 {bestCandidate.DisplayLabel}（{bestCandidateQuota.FormatCompactBadgeSuffix()}）。";
                     return new QuotaFailoverResult(
                         Triggered: true,
                         Switched: true,
@@ -308,7 +308,7 @@ internal static class SwitchCoordinator
 
             if (gwSwitch.Success)
             {
-                var msg = $"检测到所有账号 5h 额度已耗尽，已自动切换到自定义网关 {chosenGateway.DisplayName} ({chosenGateway.Id})。";
+                var msg = $"当前账号额度受限，未找到其他可用账号，已自动切换到自定义网关 {chosenGateway.DisplayName} ({chosenGateway.Id})。";
                 return new QuotaFailoverResult(
                     Triggered: true,
                     Switched: true,
@@ -321,15 +321,12 @@ internal static class SwitchCoordinator
 
         var exhaustedStatus = await QueryStatusAsync(settings, codexHome, appDataOverride, probeNetwork: false, cancellationToken: cancellationToken)
             .ConfigureAwait(false);
-        var resetHint = activeQuota.FiveHourResetsAtUnix.HasValue
-            ? $"（预计 {DateTimeOffset.FromUnixTimeSeconds(activeQuota.FiveHourResetsAtUnix.Value).ToLocalTime():HH:mm} 重置）"
-            : string.Empty;
         return new QuotaFailoverResult(
             Triggered: true,
             Switched: false,
             null,
             null,
-            $"当前账号 5h 额度已耗尽{resetHint}，且未找到其他有额度的账号或可用网关。",
+            $"当前账号额度受限（{activeQuota.FormatDetailedSummary()}），未找到其他有额度的账号或可用网关。",
             exhaustedStatus);
     }
 
