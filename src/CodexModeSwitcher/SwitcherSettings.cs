@@ -27,6 +27,7 @@ internal sealed class SwitcherSettings
 
     public int Version { get; set; } = 1;
     public bool AutoRestartDesktop { get; set; } = true;
+    public bool AutoFailoverOnQuotaZero { get; set; } = true;
     public bool ShowWindowBadge { get; set; } = true;
     public string PreferredGatewayProviderId { get; set; } = "company-gw";
     public string? SelectedChatGptAccountKey { get; set; }

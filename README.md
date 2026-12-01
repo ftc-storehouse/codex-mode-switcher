@@ -33,6 +33,8 @@
    - **解决**：通过系统内置 `winsqlite3.dll` 毫秒级自动解除账号归属锁，所有历史对话在任意账号与网关间自由共享。
 4. **痛点四：传统 `codex logout` 切换每次都要重新走浏览器扫码/网页登录**
    - **解决**：内置多账号凭证保险箱（`vault/accounts/`），只需首次通过浏览器授权一次，后续在 **多个 ChatGPT 账号 ⇄ 多个 API 网关** 之间来回切换均秒级生效、免重复登录。
+5. **痛点五：ChatGPT 账号 5 小时额度用光才被动报错中断工作**
+   - **解决**：双通道自动监测当前账号 **5 小时窗口剩余额度与周额度**（`FileSystemWatcher` 毫秒级监听 `.jsonl` 每轮 `rate_limits` 事件 + `codex app-server` 官方 JSON-RPC `account/rateLimits/read` 实时核验）；当检测到 5h 额度降至 `0%`（或触发限额拦截）时，**全自动切换到保险箱中剩余 5h 额度最高的其他 ChatGPT 账号**；若所有已存账号均无额度，则**自动无缝回退到可用的自定义 API 网关**并通知切换结果。
 
 ---
 
@@ -41,8 +43,9 @@
 - **双桌面交互入口**：
   - **窗口标题栏无焦点悬浮胶囊**：仅当 Codex 桌面端位于前台时显示，采用 `WS_EX_NOACTIVATE` 不抢输入框焦点；默认位置自动避让右上角的 `CodexTokenOverlay` 状态条，支持直接按住拖拽调整位置或右键隐藏。
   - **系统托盘常驻面板**：左键单击弹出可视化卡片，右键菜单支持快速翻转模式与开机自启。
-- **多账号 & 多网关管理**：
-  - **ChatGPT 登录账号卡片**：右侧内置 **「切换账号 ▾」** 菜单，支持一键切换多个已保存账号、浏览器授权新增账号（后台自动捕获入库）、或导入外部 `auth.json`。
+- **多账号 & 多网关管理 + 5h 额度自动故障转移**：
+  - **ChatGPT 登录账号卡片**：实时展示当前账号 `5h 剩余 XX% (HH:mm 重置) · 周剩余 YY%`，标题栏胶囊同步显示 `ChatGPT · 5h XX%`（低于 `10%` 或耗尽时指示灯自动变黄预警）；右侧 **「切换账号 ▾」** 菜单支持一键切换账号、**「🔄 检测全部已存账号 5h 额度」**、浏览器授权新增账号或导入外部 `auth.json`。
+  - **5 小时额度归零自动切换**：勾选 **「5小时额度为 0 时自动切换可用账号或网关」**（默认开启）后，一旦当前账号 5h 额度归零，自动按 **「有额度的其他保存账号（取剩余最高者） → 可用自定义 API 网关」** 顺序完成切换、清洗跨账号会话并重启桌面端。
   - **自定义网关卡片**：自动识别 `config.toml` 中所有 `[model_providers.<id>]`，支持 **「换网关 ↻」** 循环切换，并实时检测环境变量密钥与网关 HTTP 连通延迟；分模式独立记忆各自使用的 `model`。
 - **行级无损 TOML 编辑**：仅精准修改顶层键值与网关块，100% 原样保留注释、Windows 单引号路径（`'\\?\C:\...'`）、`[plugins.*]` 与 `[mcp_servers.*]`。
 - **144Hz 原生丝滑体验**：采用 Win32 `SetWinEventHook` 事件驱动替代高频轮询，拖动 Codex 窗口时胶囊零延迟贴合跟随、空闲 CPU 占用趋近 `0%`；面板采用热区（`HoverZone`）状态机与 DPI 字体缓存，高回报率鼠标滑过零冗余重绘。
@@ -80,8 +83,11 @@ flowchart LR
 同一个 `CodexModeSwitcher.exe` 同时支持无界面命令行调用，方便绑定全局快捷键、Stream Deck 或自动化脚本：
 
 ```powershell
-# 查看当前模式、已存账号数量及网关健康状态 (JSON)
+# 查看当前模式、5h 剩余额度、已存账号数量及网关健康状态 (JSON)
 CodexModeSwitcher.exe --status
+
+# 检测当前账号 5h 额度，若为 0% 则自动切换到有额度的其他账号或可用网关
+CodexModeSwitcher.exe --check-quota-failover --restart-desktop
 
 # 在 ChatGPT 官方账号 与 默认网关 之间一键翻转并重启桌面端
 CodexModeSwitcher.exe --toggle --restart-desktop
@@ -109,7 +115,7 @@ CodexModeSwitcher.exe --import-auth "C:\path\to\auth.json"
 # 1. 编译解决方案
 dotnet build CodexModeSwitcher.sln -c Release
 
-# 2. 运行全部 20 项隔离沙箱单元与集成测试（不会触碰本机真实 ~/.codex）
+# 2. 运行全部 24 项隔离沙箱单元与集成测试（不会触碰本机真实 ~/.codex）
 dotnet run --project tests\CodexModeSwitcher.Tests -c Release --no-build
 
 # 3. 发布单文件 EXE 并安装到 %LOCALAPPDATA%\Programs\CodexModeSwitcher

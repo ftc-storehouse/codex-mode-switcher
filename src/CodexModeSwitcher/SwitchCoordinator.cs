@@ -3,6 +3,7 @@ namespace CodexModeSwitcher;
 internal sealed record SwitcherStatusReport(
     CodexConfigSnapshot Config,
     ChatGptAccountSummary Account,
+    AccountQuotaSnapshot? ActiveQuota,
     IReadOnlyList<GatewayHealthSummary> Gateways,
     bool IsDesktopRunning,
     DateTime CheckedAtLocal)
@@ -14,11 +15,18 @@ internal sealed record SwitcherStatusReport(
 
     public bool IsCurrentModeHealthy => Config.ActiveMode == CodexModeKind.CustomGateway
         ? (ActiveGatewayHealth?.IsHealthy ?? false)
-        : (Account.IsLoggedIn && !Account.IsExpired);
+        : (Account.IsLoggedIn
+           && !Account.IsExpired
+           && ActiveQuota?.IsQuotaExhausted != true
+           && !(ActiveQuota?.EffectiveFiveHourRemainingPercent <= 10.0));
 
     public string BadgeShortText => Config.ActiveMode == CodexModeKind.CustomGateway
         ? $"API · {Config.ActiveProviderId}"
-        : (Account.IsLoggedIn ? "账号 · ChatGPT" : "账号 · 待登录");
+        : !Account.IsLoggedIn
+            ? "账号 · 待登录"
+            : ActiveQuota is not null
+                ? $"ChatGPT · {ActiveQuota.FormatCompactBadgeSuffix()}"
+                : "账号 · ChatGPT";
 
     public string TrayTooltipText
     {
@@ -26,9 +34,11 @@ internal sealed record SwitcherStatusReport(
         {
             var mode = Config.ActiveMode == CodexModeKind.CustomGateway
                 ? $"API ({Config.ActiveProviderId})"
-                : "ChatGPT 账号";
+                : ActiveQuota is not null
+                    ? $"ChatGPT ({ActiveQuota.FormatCompactBadgeSuffix()})"
+                    : "ChatGPT 账号";
             var model = string.IsNullOrWhiteSpace(Config.ActiveModel) ? string.Empty : $" · {Config.ActiveModel}";
-            var raw = $"Codex 模式：{mode}{model}";
+            var raw = $"Codex：{mode}{model}";
             return raw.Length <= 63 ? raw : raw[..63];
         }
     }
@@ -42,6 +52,14 @@ internal sealed record SwitchExecutionResult(
     int StoppedCcSwitchCount,
     SwitcherStatusReport UpdatedStatus);
 
+internal sealed record QuotaFailoverResult(
+    bool Triggered,
+    bool Switched,
+    CodexModeKind? SwitchedToMode,
+    string? TargetIdentifier,
+    string Message,
+    SwitcherStatusReport Status);
+
 internal static class SwitchCoordinator
 {
     public static async Task<SwitcherStatusReport> QueryStatusAsync(
@@ -49,6 +67,8 @@ internal static class SwitchCoordinator
         string? codexHomeOverride = null,
         string? appDataOverride = null,
         bool probeNetwork = true,
+        bool probeQuotaLive = false,
+        DateTime? minRolloutEventUtc = null,
         CancellationToken cancellationToken = default)
     {
         var config = CodexConfigService.ReadSnapshot(codexHomeOverride, appDataOverride);
@@ -60,7 +80,42 @@ internal static class SwitchCoordinator
             allowEmbeddedSeed: null,
             settings);
 
-        // Only probe HTTP reachability for the active or preferred gateway to avoid unnecessary network overhead.
+        AccountQuotaSnapshot? activeQuota = CodexQuotaService.GetCachedQuota(account.SelectedAccountKey);
+
+        if (config.ActiveMode == CodexModeKind.ChatGptAccount && account.IsLoggedIn)
+        {
+            var rolloutQuota = CodexQuotaService.TryReadLatestQuotaFromRollouts(config.CodexHome, minRolloutEventUtc);
+            if (rolloutQuota is not null
+                && (activeQuota is null || rolloutQuota.SampledAtUtc >= activeQuota.SampledAtUtc))
+            {
+                activeQuota = rolloutQuota;
+                CodexQuotaService.UpdateCachedQuota(account.SelectedAccountKey, rolloutQuota);
+            }
+
+            if (probeQuotaLive)
+            {
+                var liveQuota = await CodexQuotaService.ProbeLiveQuotaAsync(config.CodexHome, cancellationToken)
+                    .ConfigureAwait(false);
+                if (liveQuota is not null)
+                {
+                    activeQuota = liveQuota;
+                    CodexQuotaService.UpdateCachedQuota(account.SelectedAccountKey, liveQuota);
+                }
+            }
+        }
+        else if (probeQuotaLive && !string.IsNullOrWhiteSpace(account.SelectedAccountKey))
+        {
+            var vaultQuota = await CodexQuotaService.ProbeSavedVaultAccountQuotaAsync(
+                    account.SelectedAccountKey,
+                    appDataOverride,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            if (vaultQuota is not null)
+            {
+                activeQuota = vaultQuota;
+            }
+        }
+
         var preferredId = config.ActiveProviderId ?? SelectDefaultGatewayId(config, settings);
         var gatewayTasks = config.CustomProviders
             .Select(p =>
@@ -80,9 +135,202 @@ internal static class SwitchCoordinator
         return new SwitcherStatusReport(
             config,
             account,
+            activeQuota,
             gateways,
             desktopRunning,
             DateTime.Now);
+    }
+
+    /// <summary>
+    /// Checks whether the currently active ChatGPT account's 5-hour (or weekly) quota is exhausted (0%),
+    /// and if so:
+    /// 1) Probes all other saved ChatGPT accounts and switches to the one with the highest remaining 5h quota (> 0%);
+    /// 2) If no saved ChatGPT account has remaining quota, automatically falls back to an available API gateway!
+    /// </summary>
+    public static async Task<QuotaFailoverResult> CheckAndFailoverIfQuotaExhaustedAsync(
+        SwitcherSettings settings,
+        bool restartRunningDesktop,
+        string? codexHomeOverride = null,
+        string? appDataOverride = null,
+        bool syncRealSystemProcesses = true,
+        AccountQuotaSnapshot? preObservedQuota = null,
+        Func<string, CancellationToken, Task<AccountQuotaSnapshot?>>? vaultAccountProber = null,
+        Func<ModelProviderDefinition, CancellationToken, Task<GatewayHealthSummary>>? gatewayProber = null,
+        CancellationToken cancellationToken = default)
+    {
+        var codexHome = CodexConfigService.ResolveCodexHome(codexHomeOverride);
+        var snapshot = CodexConfigService.ReadSnapshot(codexHome, appDataOverride);
+
+        if (snapshot.ActiveMode != CodexModeKind.ChatGptAccount)
+        {
+            var nonAccStatus = await QueryStatusAsync(settings, codexHome, appDataOverride, probeNetwork: false, cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+            return new QuotaFailoverResult(false, false, null, null, "当前处于网关模式，无需检测账号额度。", nonAccStatus);
+        }
+
+        var account = CodexAuthVault.InspectAndSyncBackup(codexHome, appDataOverride, allowEmbeddedSeed: false, settings);
+        if (!account.IsLoggedIn)
+        {
+            var unauthStatus = await QueryStatusAsync(settings, codexHome, appDataOverride, probeNetwork: false, cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+            return new QuotaFailoverResult(false, false, null, null, "当前尚未登录 ChatGPT 账号。", unauthStatus);
+        }
+
+        // Confirm current account's quota (live probe when running against real system, with rollout fallback)
+        var activeQuota = preObservedQuota;
+        if (syncRealSystemProcesses
+            && vaultAccountProber is null
+            && CodexConfigService.FindCodexCliExecutable() is not null)
+        {
+            var liveVerify = await CodexQuotaService.ProbeLiveQuotaAsync(codexHome, cancellationToken).ConfigureAwait(false);
+            if (liveVerify is not null)
+            {
+                activeQuota = liveVerify;
+            }
+        }
+
+        activeQuota ??= CodexQuotaService.TryReadLatestQuotaFromRollouts(codexHome);
+
+        if (activeQuota is not null)
+        {
+            CodexQuotaService.UpdateCachedQuota(account.SelectedAccountKey, activeQuota);
+        }
+
+        if (activeQuota is null || !activeQuota.IsQuotaExhausted)
+        {
+            var okStatus = await QueryStatusAsync(settings, codexHome, appDataOverride, probeNetwork: false, cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+            var remText = activeQuota is not null ? activeQuota.FormatDetailedSummary() : "额度未知";
+            return new QuotaFailoverResult(false, false, null, null, $"当前账号额度充足 ({remText})。", okStatus);
+        }
+
+        // Current account's 5-hour (or weekly) quota IS exhausted (0%)!
+        // Step 1: Search other saved ChatGPT accounts in vault for one with remaining quota > 0%.
+        var savedAccounts = account.SavedAccounts ?? CodexAuthVault.ListSavedAccounts(account.SelectedAccountKey, appDataOverride);
+        var currentKey = account.SelectedAccountKey;
+        var prober = vaultAccountProber
+            ?? ((slotKey, ct) => CodexQuotaService.ProbeSavedVaultAccountQuotaAsync(slotKey, appDataOverride, ct));
+
+        SavedChatGptAccount? bestCandidate = null;
+        AccountQuotaSnapshot? bestCandidateQuota = null;
+
+        foreach (var candidate in savedAccounts)
+        {
+            if (candidate.IsExpired
+                || (!string.IsNullOrWhiteSpace(currentKey) && candidate.AccountKey.Equals(currentKey, StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+
+            var candidateQuota = await prober(candidate.AccountKey, cancellationToken).ConfigureAwait(false);
+            if (candidateQuota is null || candidateQuota.IsQuotaExhausted || candidateQuota.EffectiveFiveHourRemainingPercent <= 0.001)
+            {
+                continue;
+            }
+
+            if (bestCandidateQuota is null
+                || candidateQuota.EffectiveFiveHourRemainingPercent > bestCandidateQuota.EffectiveFiveHourRemainingPercent)
+            {
+                bestCandidate = candidate;
+                bestCandidateQuota = candidateQuota;
+            }
+        }
+
+        if (bestCandidate is not null && bestCandidateQuota is not null)
+        {
+            if (CodexAuthVault.TrySelectSavedAccount(bestCandidate.AccountKey, codexHome, settings, appDataOverride, out _))
+            {
+                CodexQuotaService.UpdateCachedQuota(bestCandidate.AccountKey, bestCandidateQuota);
+                var sw = await ExecuteSwitchAsync(
+                    CodexModeKind.ChatGptAccount,
+                    providerId: null,
+                    restartRunningDesktop: restartRunningDesktop,
+                    launchDesktopIfClosed: false,
+                    settings,
+                    codexHome,
+                    appDataOverride,
+                    validateWithCli: false,
+                    probeNetworkAfter: false,
+                    isolateGatewayBlocksInAccountMode: true,
+                    syncRealSystemProcesses: syncRealSystemProcesses).ConfigureAwait(false);
+
+                if (sw.Success)
+                {
+                    var msg = $"检测到原账号 5h 额度已耗尽，已自动切换到账号 {bestCandidate.DisplayLabel}（5h 剩余 {bestCandidateQuota.EffectiveFiveHourRemainingPercent:0}%）。";
+                    return new QuotaFailoverResult(
+                        Triggered: true,
+                        Switched: true,
+                        CodexModeKind.ChatGptAccount,
+                        bestCandidate.DisplayLabel,
+                        msg,
+                        sw.UpdatedStatus with { ActiveQuota = bestCandidateQuota });
+                }
+            }
+        }
+
+        // Step 2: No other ChatGPT account has quota -> Fall back to Custom API Gateway!
+        if (snapshot.CustomProviders.Count > 0)
+        {
+            var gwProber = gatewayProber
+                ?? ((prov, ct) => CodexAuthVault.ProbeGatewayHealthAsync(prov, probeNetwork: true, ct));
+
+            var orderedProviders = snapshot.CustomProviders
+                .OrderByDescending(p => p.Id.Equals(settings.PreferredGatewayProviderId, StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+
+            ModelProviderDefinition? chosenGateway = null;
+            foreach (var prov in orderedProviders)
+            {
+                var health = await gwProber(prov, cancellationToken).ConfigureAwait(false);
+                if (health.IsHealthy)
+                {
+                    chosenGateway = prov;
+                    break;
+                }
+            }
+
+            // Even if HTTP ping timed out transiently, fall back to the preferred gateway whose env_key is present.
+            chosenGateway ??= orderedProviders.FirstOrDefault(p => CodexAuthVault.IsEnvironmentKeyPresent(p.EnvKey))
+                ?? orderedProviders[0];
+
+            var gwSwitch = await ExecuteSwitchAsync(
+                CodexModeKind.CustomGateway,
+                chosenGateway.Id,
+                restartRunningDesktop: restartRunningDesktop,
+                launchDesktopIfClosed: false,
+                settings,
+                codexHome,
+                appDataOverride,
+                validateWithCli: false,
+                probeNetworkAfter: false,
+                isolateGatewayBlocksInAccountMode: true,
+                syncRealSystemProcesses: syncRealSystemProcesses).ConfigureAwait(false);
+
+            if (gwSwitch.Success)
+            {
+                var msg = $"检测到所有账号 5h 额度已耗尽，已自动切换到自定义网关 {chosenGateway.DisplayName} ({chosenGateway.Id})。";
+                return new QuotaFailoverResult(
+                    Triggered: true,
+                    Switched: true,
+                    CodexModeKind.CustomGateway,
+                    chosenGateway.Id,
+                    msg,
+                    gwSwitch.UpdatedStatus);
+            }
+        }
+
+        var exhaustedStatus = await QueryStatusAsync(settings, codexHome, appDataOverride, probeNetwork: false, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        var resetHint = activeQuota.FiveHourResetsAtUnix.HasValue
+            ? $"（预计 {DateTimeOffset.FromUnixTimeSeconds(activeQuota.FiveHourResetsAtUnix.Value).ToLocalTime():HH:mm} 重置）"
+            : string.Empty;
+        return new QuotaFailoverResult(
+            Triggered: true,
+            Switched: false,
+            null,
+            null,
+            $"当前账号 5h 额度已耗尽{resetHint}，且未找到其他有额度的账号或可用网关。",
+            exhaustedStatus);
     }
 
     public static async Task<SwitchExecutionResult> ExecuteSwitchAsync(
@@ -102,7 +350,6 @@ internal static class SwitchCoordinator
         var isDefaultRealHome = string.IsNullOrWhiteSpace(codexHomeOverride) && syncRealSystemProcesses;
         var stoppedCcSwitch = 0;
 
-        // 1. When switching to ChatGPT Account mode, ALWAYS exit local cc-switch first so its watcher cannot revert config/threads!
         if (targetMode == CodexModeKind.ChatGptAccount && isDefaultRealHome)
         {
             stoppedCcSwitch = CodexDesktopController.StopCcSwitchProcesses();
@@ -165,7 +412,7 @@ internal static class SwitchCoordinator
             needsLogin = vaultResult.NeedsBrowserLogin;
             if (vaultResult.NeedsBrowserLogin)
             {
-                extraNotes.Add("请点「切换账号」导入或登录 ChatGPT。");
+                extraNotes.Add("请点「浏览器登录账号」完成首次授权。");
             }
         }
         else
@@ -193,7 +440,14 @@ internal static class SwitchCoordinator
             CodexDesktopController.SyncLocalThreadProviders(codexHome, targetThreadProvider);
         }
 
-        var updatedStatus = await QueryStatusAsync(settings, codexHome, appDataOverride, probeNetworkAfter).ConfigureAwait(false);
+        var updatedStatus = await QueryStatusAsync(
+            settings,
+            codexHome,
+            appDataOverride,
+            probeNetworkAfter,
+            probeQuotaLive: false,
+            minRolloutEventUtc: DateTime.UtcNow).ConfigureAwait(false);
+
         return new SwitchExecutionResult(
             true,
             string.Join(" ", extraNotes),

@@ -26,18 +26,25 @@ internal sealed class SwitcherTrayContext : ApplicationContext
     private readonly ToolStripMenuItem _loginChatGptItem;
     private readonly ToolStripMenuItem _restartDesktopItem;
     private readonly ToolStripMenuItem _autoRestartMenuItem;
+    private readonly ToolStripMenuItem _autoFailoverMenuItem;
     private readonly ToolStripMenuItem _showBadgeMenuItem;
     private readonly ToolStripMenuItem _resetBadgePosItem;
     private readonly ToolStripMenuItem _startupMenuItem;
 
     private readonly System.Windows.Forms.Timer _fallbackWindowTimer;
     private readonly System.Windows.Forms.Timer _statusPollTimer;
+    private readonly System.Windows.Forms.Timer _rolloutDebounceTimer;
     private readonly CancellationTokenSource _cts = new();
+    private FileSystemWatcher? _sessionsWatcher;
 
     private SwitcherPalette _palette = SwitcherPalette.Current();
     private SwitcherStatusReport? _status;
     private CodexHostWindow? _currentCodexWindow;
+    private DateTime _lastModeOrAccountSwitchUtc = DateTime.UtcNow.AddHours(-6);
+    private DateTime _lastAutoFailoverUtc = DateTime.MinValue;
+    private DateTime _lastLiveQuotaProbeUtc = DateTime.MinValue;
     private bool _isSwitching;
+    private int _failoverInFlight;
     private int _trackQueued;
     private int _pollBusy;
     private int _disposed;
@@ -83,6 +90,24 @@ internal sealed class SwitcherTrayContext : ApplicationContext
             _settings.AutoRestartDesktop = _autoRestartMenuItem.Checked;
             _settings.TrySave(_appDataOverride);
             SyncFlyout();
+        };
+
+        _autoFailoverMenuItem = new ToolStripMenuItem("5小时额度为 0 时自动切换可用账号或网关")
+        {
+            CheckOnClick = true,
+            Checked = _settings.AutoFailoverOnQuotaZero
+        };
+        _autoFailoverMenuItem.CheckedChanged += (_, _) =>
+        {
+            _settings.AutoFailoverOnQuotaZero = _autoFailoverMenuItem.Checked;
+            _settings.TrySave(_appDataOverride);
+            SyncFlyout();
+            if (_settings.AutoFailoverOnQuotaZero
+                && _status?.Config.ActiveMode == CodexModeKind.ChatGptAccount
+                && _status.ActiveQuota?.IsQuotaExhausted == true)
+            {
+                _ = TriggerAutoQuotaFailoverAsync(_status.ActiveQuota);
+            }
         };
 
         _showBadgeMenuItem = new ToolStripMenuItem("在 Codex 窗口显示悬浮胶囊")
@@ -142,6 +167,7 @@ internal sealed class SwitcherTrayContext : ApplicationContext
         _menu.Items.Add(_restartDesktopItem);
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add(_autoRestartMenuItem);
+        _menu.Items.Add(_autoFailoverMenuItem);
         _menu.Items.Add(_showBadgeMenuItem);
         _menu.Items.Add(_resetBadgePosItem);
         _menu.Items.Add(_startupMenuItem);
@@ -206,7 +232,7 @@ internal sealed class SwitcherTrayContext : ApplicationContext
         _flyoutForm.AccountSwitchMenuRequested += (_, btnScreenBounds) =>
             ShowAccountSwitchPopup(btnScreenBounds);
         _flyoutForm.RefreshRequested += async (_, _) =>
-            await RefreshStatusAsync(probeNetwork: true);
+            await RefreshStatusAsync(probeNetwork: true, probeQuotaLive: true);
         _flyoutForm.BrowserLoginRequested += async (_, _) =>
             await HandleBrowserLoginNewAccountAsync();
         _flyoutForm.RestartDesktopRequested += async (_, _) =>
@@ -217,6 +243,18 @@ internal sealed class SwitcherTrayContext : ApplicationContext
             _autoRestartMenuItem.Checked = enabled;
             _settings.TrySave(_appDataOverride);
         };
+        _flyoutForm.AutoFailoverChanged += (_, enabled) =>
+        {
+            _settings.AutoFailoverOnQuotaZero = enabled;
+            _autoFailoverMenuItem.Checked = enabled;
+            _settings.TrySave(_appDataOverride);
+            if (enabled
+                && _status?.Config.ActiveMode == CodexModeKind.ChatGptAccount
+                && _status.ActiveQuota?.IsQuotaExhausted == true)
+            {
+                _ = TriggerAutoQuotaFailoverAsync(_status.ActiveQuota);
+            }
+        };
 
         SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
 
@@ -226,13 +264,172 @@ internal sealed class SwitcherTrayContext : ApplicationContext
         _fallbackWindowTimer.Tick += (_, _) => TrackCodexWindow();
         _fallbackWindowTimer.Start();
 
+        _rolloutDebounceTimer = new System.Windows.Forms.Timer { Interval = 450 };
+        _rolloutDebounceTimer.Tick += async (_, _) =>
+        {
+            _rolloutDebounceTimer.Stop();
+            await OnRolloutActivityDebouncedAsync();
+        };
+        SetupSessionsRolloutWatcher();
+
         _statusPollTimer = new System.Windows.Forms.Timer { Interval = 20000 };
-        _statusPollTimer.Tick += async (_, _) => await RefreshStatusAsync(probeNetwork: true);
+        _statusPollTimer.Tick += async (_, _) =>
+        {
+            var probeQuotaLive = (_status?.Config.ActiveMode == CodexModeKind.ChatGptAccount)
+                && (_status.ActiveQuota is null || (DateTime.UtcNow - _lastLiveQuotaProbeUtc) >= TimeSpan.FromMinutes(2));
+            await RefreshStatusAsync(probeNetwork: true, probeQuotaLive: probeQuotaLive);
+        };
         _statusPollTimer.Start();
 
         TrackCodexWindow();
-        _ = RefreshStatusAsync(probeNetwork: true);
+        _ = RefreshStatusAsync(probeNetwork: true, probeQuotaLive: true);
         _ = RunWakePipeServerAsync(_cts.Token);
+    }
+
+    private void SetupSessionsRolloutWatcher()
+    {
+        try
+        {
+            var codexHome = CodexConfigService.ResolveCodexHome(_codexHomeOverride);
+            var sessionsRoot = Path.Combine(codexHome, "sessions");
+            Directory.CreateDirectory(sessionsRoot);
+
+            var watcher = new FileSystemWatcher(sessionsRoot, "*.jsonl")
+            {
+                IncludeSubdirectories = true,
+                NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName,
+                EnableRaisingEvents = true
+            };
+
+            FileSystemEventHandler onChanged = (_, _) =>
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    return;
+                }
+
+                _uiContext.Post(_ =>
+                {
+                    if (Volatile.Read(ref _disposed) == 0)
+                    {
+                        _rolloutDebounceTimer.Stop();
+                        _rolloutDebounceTimer.Start();
+                    }
+                }, null);
+            };
+
+            watcher.Changed += onChanged;
+            watcher.Created += onChanged;
+            _sessionsWatcher = watcher;
+        }
+        catch
+        {
+        }
+    }
+
+    private async Task OnRolloutActivityDebouncedAsync()
+    {
+        if (Volatile.Read(ref _disposed) != 0 || _isSwitching)
+        {
+            return;
+        }
+
+        var activeMode = _status?.Config.ActiveMode
+            ?? CodexConfigService.ReadSnapshot(_codexHomeOverride, _appDataOverride).ActiveMode;
+        if (activeMode != CodexModeKind.ChatGptAccount)
+        {
+            return;
+        }
+
+        var codexHome = CodexConfigService.ResolveCodexHome(_codexHomeOverride);
+        var minEventUtc = _lastModeOrAccountSwitchUtc;
+        var rolloutQuota = await Task.Run(() => CodexQuotaService.TryReadLatestQuotaFromRollouts(codexHome, minEventUtc));
+        if (rolloutQuota is null || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        var accountKey = _status?.Account.SelectedAccountKey ?? _settings.SelectedChatGptAccountKey;
+        CodexQuotaService.UpdateCachedQuota(accountKey, rolloutQuota);
+
+        if (_status is not null)
+        {
+            _status = _status with { ActiveQuota = rolloutQuota };
+            SyncUiFromStatus();
+        }
+
+        if (_settings.AutoFailoverOnQuotaZero && rolloutQuota.IsQuotaExhausted)
+        {
+            await TriggerAutoQuotaFailoverAsync(rolloutQuota);
+        }
+    }
+
+    private async Task TriggerAutoQuotaFailoverAsync(AccountQuotaSnapshot? observedQuota)
+    {
+        if (Volatile.Read(ref _disposed) != 0
+            || _isSwitching
+            || !_settings.AutoFailoverOnQuotaZero
+            || (DateTime.UtcNow - _lastAutoFailoverUtc) < TimeSpan.FromSeconds(25))
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _failoverInFlight, 1, 0) != 0)
+        {
+            return;
+        }
+
+        _isSwitching = true;
+        SyncUiFromStatus("检测到 5h 额度耗尽，正在自动切换可用账号或网关…");
+
+        try
+        {
+            var shouldRestart = _settings.AutoRestartDesktop && CodexDesktopController.IsCodexDesktopRunning();
+            var failover = await Task.Run(() => SwitchCoordinator.CheckAndFailoverIfQuotaExhaustedAsync(
+                _settings,
+                restartRunningDesktop: shouldRestart,
+                _codexHomeOverride,
+                _appDataOverride,
+                syncRealSystemProcesses: true,
+                preObservedQuota: observedQuota,
+                cancellationToken: _cts.Token));
+
+            _lastAutoFailoverUtc = DateTime.UtcNow;
+            _status = failover.Status;
+            _isSwitching = false;
+
+            if (failover.Switched)
+            {
+                _lastModeOrAccountSwitchUtc = DateTime.UtcNow;
+                _lastLiveQuotaProbeUtc = DateTime.UtcNow;
+                SyncUiFromStatus(failover.Message);
+                _trayIcon.ShowBalloonTip(4500, "5h 额度耗尽 · 已自动切换", failover.Message, ToolTipIcon.Info);
+
+                if (failover.SwitchedToMode == CodexModeKind.CustomGateway)
+                {
+                    _ = RefreshStatusAsync(probeNetwork: true, probeQuotaLive: false, feedbackOverride: failover.Message);
+                }
+            }
+            else if (failover.Triggered)
+            {
+                SyncUiFromStatus(failover.Message);
+                _trayIcon.ShowBalloonTip(4500, "5h 额度已耗尽", failover.Message, ToolTipIcon.Warning);
+            }
+            else
+            {
+                SyncUiFromStatus();
+            }
+        }
+        catch (Exception ex)
+        {
+            _isSwitching = false;
+            SyncUiFromStatus($"自动切换失败：{ex.Message}");
+        }
+        finally
+        {
+            _isSwitching = false;
+            Interlocked.Exchange(ref _failoverInFlight, 0);
+        }
     }
 
     private void ScheduleWindowTrack()
@@ -294,7 +491,12 @@ internal sealed class SwitcherTrayContext : ApplicationContext
         {
             foreach (var acc in saved)
             {
-                var item = new ToolStripMenuItem(acc.DisplayLabel)
+                var cachedQuota = (isAccountMode && acc.IsSelected ? _status?.ActiveQuota : null)
+                    ?? CodexQuotaService.GetCachedQuota(acc.AccountKey);
+                var quotaSuffix = cachedQuota is not null
+                    ? $" · {cachedQuota.FormatCompactBadgeSuffix()}"
+                    : string.Empty;
+                var item = new ToolStripMenuItem(acc.DisplayLabel + quotaSuffix)
                 {
                     Checked = isAccountMode && acc.IsSelected
                 };
@@ -305,6 +507,13 @@ internal sealed class SwitcherTrayContext : ApplicationContext
         }
 
         target.Add(new ToolStripSeparator());
+
+        if (saved.Count > 0)
+        {
+            var probeAllItem = new ToolStripMenuItem("🔄 检测全部已存账号 5h 额度");
+            probeAllItem.Click += async (_, _) => await ProbeAllSavedAccountsQuotaAsync();
+            target.Add(probeAllItem);
+        }
 
         var importItem = new ToolStripMenuItem("➕ 导入新账号 (选择 auth.json)…");
         importItem.Click += async (_, _) => await HandleImportAuthJsonAndSwitchAsync();
@@ -328,13 +537,53 @@ internal sealed class SwitcherTrayContext : ApplicationContext
                 delItem.Click += async (_, _) =>
                 {
                     CodexAuthVault.RemoveSavedAccount(capturedKey, _settings, _appDataOverride);
-                    await RefreshStatusAsync(probeNetwork: false, feedbackOverride: "已移除该保存的账号。");
+                    await RefreshStatusAsync(probeNetwork: false, probeQuotaLive: false, feedbackOverride: "已移除该保存的账号。");
                 };
                 deleteMenu.DropDownItems.Add(delItem);
             }
 
             target.Add(deleteMenu);
         }
+    }
+
+    private async Task ProbeAllSavedAccountsQuotaAsync()
+    {
+        var saved = CodexAuthVault.ListSavedAccounts(_settings.SelectedChatGptAccountKey, _appDataOverride);
+        if (saved.Count == 0)
+        {
+            return;
+        }
+
+        SyncFlyout($"正在检测 {saved.Count} 个账号的 5h 额度…");
+        var checkedCount = 0;
+        var availableCount = 0;
+
+        await Task.Run(async () =>
+        {
+            foreach (var acc in saved)
+            {
+                if (acc.IsExpired || _cts.IsCancellationRequested)
+                {
+                    continue;
+                }
+
+                var snap = await CodexQuotaService.ProbeSavedVaultAccountQuotaAsync(acc.AccountKey, _appDataOverride, _cts.Token)
+                    .ConfigureAwait(false);
+                if (snap is not null)
+                {
+                    Interlocked.Increment(ref checkedCount);
+                    if (!snap.IsQuotaExhausted)
+                    {
+                        Interlocked.Increment(ref availableCount);
+                    }
+                }
+            }
+        });
+
+        await RefreshStatusAsync(
+            probeNetwork: false,
+            probeQuotaLive: false,
+            feedbackOverride: $"已检测 {checkedCount} 个账号，其中 {availableCount} 个仍有 5h 额度。");
     }
 
     private async Task SwitchToSavedAccountAndActivateAsync(string accountKey)
@@ -412,7 +661,7 @@ internal sealed class SwitcherTrayContext : ApplicationContext
         }
     }
 
-    private async Task RefreshStatusAsync(bool probeNetwork, string? feedbackOverride = null)
+    private async Task RefreshStatusAsync(bool probeNetwork, bool probeQuotaLive = false, string? feedbackOverride = null)
     {
         if (Volatile.Read(ref _disposed) != 0
             || Interlocked.CompareExchange(ref _pollBusy, 1, 0) != 0)
@@ -422,11 +671,19 @@ internal sealed class SwitcherTrayContext : ApplicationContext
 
         try
         {
+            if (probeQuotaLive)
+            {
+                _lastLiveQuotaProbeUtc = DateTime.UtcNow;
+            }
+
+            var minEventUtc = _lastModeOrAccountSwitchUtc;
             var report = await Task.Run(() => SwitchCoordinator.QueryStatusAsync(
                 _settings,
                 _codexHomeOverride,
                 _appDataOverride,
                 probeNetwork,
+                probeQuotaLive,
+                minEventUtc,
                 _cts.Token));
 
             if (Volatile.Read(ref _disposed) != 0)
@@ -436,6 +693,13 @@ internal sealed class SwitcherTrayContext : ApplicationContext
 
             _status = report;
             SyncUiFromStatus(feedbackOverride);
+
+            if (_settings.AutoFailoverOnQuotaZero
+                && report.Config.ActiveMode == CodexModeKind.ChatGptAccount
+                && report.ActiveQuota?.IsQuotaExhausted == true)
+            {
+                _ = TriggerAutoQuotaFailoverAsync(report.ActiveQuota);
+            }
         }
         catch
         {
@@ -513,7 +777,7 @@ internal sealed class SwitcherTrayContext : ApplicationContext
 
         try
         {
-            // Fast switch without blocking on HTTP ping; ping asynchronously right after!
+            // Fast switch without blocking on HTTP ping or live quota RPC; probe asynchronously right after!
             var result = await Task.Run(() => SwitchCoordinator.ExecuteSwitchAsync(
                 targetMode,
                 providerId,
@@ -524,6 +788,11 @@ internal sealed class SwitcherTrayContext : ApplicationContext
                 _appDataOverride,
                 validateWithCli: false,
                 probeNetworkAfter: false));
+
+            if (result.Success)
+            {
+                _lastModeOrAccountSwitchUtc = DateTime.UtcNow;
+            }
 
             _status = result.UpdatedStatus;
             _isSwitching = false;
@@ -540,10 +809,14 @@ internal sealed class SwitcherTrayContext : ApplicationContext
                     ? (result.NeedsChatGptBrowserLogin ? ToolTipIcon.Warning : ToolTipIcon.Info)
                     : ToolTipIcon.Error);
 
-            // Non-blocking background gateway ping to refresh latency indicator
+            // Non-blocking background ping / live quota query to refresh status badge immediately after switch
             if (targetMode == CodexModeKind.CustomGateway)
             {
-                _ = RefreshStatusAsync(probeNetwork: true, feedbackOverride: finalMsg);
+                _ = RefreshStatusAsync(probeNetwork: true, probeQuotaLive: false, feedbackOverride: finalMsg);
+            }
+            else if (result.Success && !result.NeedsChatGptBrowserLogin)
+            {
+                _ = RefreshStatusAsync(probeNetwork: false, probeQuotaLive: true, feedbackOverride: finalMsg);
             }
         }
         catch (Exception ex)
@@ -599,7 +872,7 @@ internal sealed class SwitcherTrayContext : ApplicationContext
 
         if (!ok)
         {
-            await RefreshStatusAsync(probeNetwork: false, feedbackOverride: msg);
+            await RefreshStatusAsync(probeNetwork: false, probeQuotaLive: false, feedbackOverride: msg);
             _trayIcon.ShowBalloonTip(3500, "凭证导入失败", msg, ToolTipIcon.Error);
             return;
         }
@@ -631,11 +904,11 @@ internal sealed class SwitcherTrayContext : ApplicationContext
 
         if (!CodexAuthVault.TryLaunchBrowserLoginForNewAccount(codexHome, _appDataOverride, out var msg))
         {
-            await RefreshStatusAsync(probeNetwork: false, feedbackOverride: msg);
+            await RefreshStatusAsync(probeNetwork: false, probeQuotaLive: false, feedbackOverride: msg);
             return;
         }
 
-        await RefreshStatusAsync(probeNetwork: false, feedbackOverride: msg);
+        await RefreshStatusAsync(probeNetwork: false, probeQuotaLive: false, feedbackOverride: msg);
         _trayIcon.ShowBalloonTip(3000, "ChatGPT 账号登录", msg, ToolTipIcon.Info);
 
         // Background watcher: capture newly written auth.json automatically upon OAuth completion!
@@ -682,6 +955,7 @@ internal sealed class SwitcherTrayContext : ApplicationContext
                 _settings.TrySave(_appDataOverride);
             }
 
+            _lastModeOrAccountSwitchUtc = DateTime.UtcNow;
             CodexDesktopController.StopCcSwitchProcesses();
             if (_settings.AutoRestartDesktop && CodexDesktopController.IsCodexDesktopRunning())
             {
@@ -696,7 +970,7 @@ internal sealed class SwitcherTrayContext : ApplicationContext
 
             _uiContext.Post(async _ =>
             {
-                await RefreshStatusAsync(probeNetwork: false, feedbackOverride: $"新账号登录成功：{summary.StatusText}");
+                await RefreshStatusAsync(probeNetwork: false, probeQuotaLive: true, feedbackOverride: $"新账号登录成功：{summary.StatusText}");
                 _trayIcon.ShowBalloonTip(3500, "新账号已保存并生效", summary.StatusText, ToolTipIcon.Info);
             }, null);
             return;
@@ -738,7 +1012,7 @@ internal sealed class SwitcherTrayContext : ApplicationContext
 
             _isSwitching = false;
             var msg = $"已修复 {cleanedFiles} 个会话文件并解除账号绑定。" + (wasRunning ? " 已重启桌面端。" : string.Empty);
-            await RefreshStatusAsync(probeNetwork: false, feedbackOverride: msg);
+            await RefreshStatusAsync(probeNetwork: false, probeQuotaLive: false, feedbackOverride: msg);
             _trayIcon.ShowBalloonTip(3500, "历史会话修复完成", msg, ToolTipIcon.Info);
         }
         finally
@@ -772,7 +1046,7 @@ internal sealed class SwitcherTrayContext : ApplicationContext
                     launchWhenNotRunning: true,
                     onAfterStoppedBeforeRelaunch: () => CodexDesktopController.SyncLocalThreadProviders(snap.CodexHome, targetProvider)));
             _isSwitching = false;
-            await RefreshStatusAsync(probeNetwork: false, feedbackOverride: outcome.Message);
+            await RefreshStatusAsync(probeNetwork: false, probeQuotaLive: false, feedbackOverride: outcome.Message);
         }
         finally
         {
@@ -890,11 +1164,20 @@ internal sealed class SwitcherTrayContext : ApplicationContext
         {
             SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
             _cts.Cancel();
+            if (_sessionsWatcher is not null)
+            {
+                try { _sessionsWatcher.EnableRaisingEvents = false; } catch { }
+                _sessionsWatcher.Dispose();
+                _sessionsWatcher = null;
+            }
+
             _winEventTracker.Dispose();
             _fallbackWindowTimer.Stop();
             _statusPollTimer.Stop();
+            _rolloutDebounceTimer.Stop();
             _fallbackWindowTimer.Dispose();
             _statusPollTimer.Dispose();
+            _rolloutDebounceTimer.Dispose();
             _trayIcon.Visible = false;
             _trayIcon.Dispose();
             TrayIconFactory.DisposeCachedIcons();

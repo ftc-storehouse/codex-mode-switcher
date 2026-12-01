@@ -78,6 +78,10 @@ internal static class TestProgram
         Run("CLI --status 输出 JSON", CliStatusOutputsJson);
         Run("CLI --toggle 往返隔离与恢复", CliToggleRoundTrip);
         Run("CLI --switch 未知网关返回码 1", CliSwitchUnknownReturnsError);
+        Run("额度解析：JSONL 与 app-server 5h/周额度及窗口重置判定", QuotaParsingFromRolloutAndAppServer);
+        Run("额度耗尽自动切换：优先切到剩余 5h 额度最高的保存账号", AutoFailoverSwitchesToHighestQuotaAccount);
+        Run("额度耗尽自动切换：所有账号均无额度时自动回退可用网关", AutoFailoverFallsBackToCustomGatewayWhenAllAccountsExhausted);
+        Run("CLI --check-quota-failover：检测到 0% 自动切回网关", CliCheckQuotaFailoverSwitchesToGateway);
         Run("集成：真实 codex CLI 校验切换后的配置", RealCodexCliValidatesSwitchedConfig);
 
         Console.WriteLine();
@@ -361,11 +365,12 @@ internal static class TestProgram
     private static void CliStatusOutputsJson()
     {
         using var env = new TestEnv(SampleConfig);
-        var (code, json) = RunCli("--status", "--no-network-probe", "--codex-home", env.CodexHome, "--appdata", env.AppData);
+        var (code, json) = RunCli("--status", "--no-network-probe", "--no-quota-probe", "--codex-home", env.CodexHome, "--appdata", env.AppData);
         AssertEq(0, code);
         using var doc = JsonDocument.Parse(json);
         AssertEq("gateway", doc.RootElement.GetProperty("activeMode").GetString());
         AssertEq("company-gw", doc.RootElement.GetProperty("activeProviderId").GetString());
+        Assert(doc.RootElement.GetProperty("autoFailoverOnQuotaZero").GetBoolean(), "默认应开启 5h 额度归零自动切换");
     }
 
     private static void CliToggleRoundTrip()
@@ -396,6 +401,236 @@ internal static class TestProgram
         using var env = new TestEnv(SampleConfig);
         var (code, _) = RunCli("--switch", "ghost-gw", "--no-network-probe", "--codex-home", env.CodexHome, "--appdata", env.AppData);
         AssertEq(1, code);
+    }
+
+    private static void QuotaParsingFromRolloutAndAppServer()
+    {
+        var futureReset = DateTimeOffset.UtcNow.AddHours(2).ToUnixTimeSeconds();
+        var futureWeekReset = DateTimeOffset.UtcNow.AddDays(4).ToUnixTimeSeconds();
+        var eventTime = DateTime.UtcNow;
+
+        var rolloutLine = JsonSerializer.Serialize(new
+        {
+            timestamp = eventTime.ToString("O"),
+            type = "event_msg",
+            payload = new
+            {
+                type = "token_count",
+                rate_limits = new
+                {
+                    limit_id = "codex",
+                    primary = new { used_percent = 48.0, window_minutes = 300, resets_at = futureReset },
+                    secondary = new { used_percent = 35.0, window_minutes = 10080, resets_at = futureWeekReset },
+                    plan_type = "plus",
+                    rate_limit_reached_type = (string?)null
+                }
+            }
+        });
+
+        Assert(CodexQuotaService.TryParseRolloutRateLimitsLine(rolloutLine, eventTime.AddSeconds(-5), out var snap1) && snap1 is not null, "应解析出 rollout 额度");
+        AssertEq(52.0, snap1!.EffectiveFiveHourRemainingPercent);
+        AssertEq(65.0, snap1.EffectiveWeeklyRemainingPercent);
+        Assert(!snap1.IsQuotaExhausted, "52% 剩余不应视为耗尽");
+        AssertEq("5h 52%", snap1.FormatCompactBadgeSuffix());
+
+        // Event older than account switch timestamp must be ignored
+        Assert(!CodexQuotaService.TryParseRolloutRateLimitsLine(rolloutLine, eventTime.AddSeconds(10), out _), "切换账号前的旧事件应被过滤");
+
+        // Expired 5h window (used_percent=100 but resets_at in the past) recovers to 100% remaining
+        var pastReset = DateTimeOffset.UtcNow.AddMinutes(-5).ToUnixTimeSeconds();
+        var resetSnap = new AccountQuotaSnapshot(100.0, pastReset, 20.0, futureWeekReset, true, null, DateTime.UtcNow.AddHours(-5));
+        Assert(resetSnap.IsFiveHourWindowResetNow, "过去时间的窗口应判定为已重置");
+        AssertEq(100.0, resetSnap.EffectiveFiveHourRemainingPercent);
+        Assert(!resetSnap.IsQuotaExhausted, "已过重置时间后不应误判耗尽");
+
+        // App-server JSON-RPC response with 0% remaining
+        var rpcLine = JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = 2,
+            result = new
+            {
+                ordinaryUsageAllowed = false,
+                rateLimitsByLimitId = new
+                {
+                    codex = new
+                    {
+                        primary = new { usedPercent = 100.0, windowDurationMins = 300, resetsAt = futureReset },
+                        secondary = new { usedPercent = 60.0, windowDurationMins = 10080, resetsAt = futureWeekReset },
+                        rateLimitReachedType = "five_hour_limit"
+                    }
+                }
+            }
+        });
+        Assert(CodexQuotaService.TryParseAppServerRateLimitsResponse(rpcLine, out var rpcSnap) && rpcSnap is not null, "应解析出 app-server 响应");
+        AssertEq(0.0, rpcSnap!.EffectiveFiveHourRemainingPercent);
+        Assert(rpcSnap.IsQuotaExhausted, "100% used + ordinaryUsageAllowed=false 应判定耗尽");
+
+        // Rollout file ending with explicit usage_limit_reached error
+        using var env = new TestEnv(null);
+        var rolloutFile = Path.Combine(env.Root, "rollout-limit.jsonl");
+        var lines =
+            rolloutLine + "\n" +
+            JsonSerializer.Serialize(new
+            {
+                timestamp = eventTime.AddSeconds(3).ToString("O"),
+                type = "event_msg",
+                payload = new { type = "error", message = "usage_limit_reached: You've hit your usage limit" }
+            }) + "\n";
+        File.WriteAllText(rolloutFile, lines, new UTF8Encoding(false));
+        var fileSnap = CodexQuotaService.TryParseLatestQuotaFromRolloutFile(rolloutFile);
+        Assert(fileSnap is not null && fileSnap.IsQuotaExhausted, "出现 usage_limit_reached 报错行时应立即判定耗尽");
+    }
+
+    private static void AutoFailoverSwitchesToHighestQuotaAccount()
+    {
+        using var env = new TestEnv(SampleConfig);
+        var settings = new SwitcherSettings();
+
+        var f1 = Path.Combine(env.Root, "a1.json");
+        var f2 = Path.Combine(env.Root, "a2.json");
+        var f3 = Path.Combine(env.Root, "a3.json");
+        File.WriteAllText(f1, BuildChatGptAuthJson("exhausted1@example.com", "plus", "acc-1"), new UTF8Encoding(false));
+        File.WriteAllText(f2, BuildChatGptAuthJson("exhausted2@example.com", "plus", "acc-2"), new UTF8Encoding(false));
+        File.WriteAllText(f3, BuildChatGptAuthJson("plenty3@example.com", "pro", "acc-3"), new UTF8Encoding(false));
+
+        Assert(CodexAuthVault.TryImportAuthFile(f2, env.CodexHome, CodexModeKind.ChatGptAccount, env.AppData, out _, settings), "导入 acc2");
+        Assert(CodexAuthVault.TryImportAuthFile(f3, env.CodexHome, CodexModeKind.ChatGptAccount, env.AppData, out _, settings), "导入 acc3");
+        Assert(CodexAuthVault.TryImportAuthFile(f1, env.CodexHome, CodexModeKind.ChatGptAccount, env.AppData, out _, settings), "导入并选中 acc1");
+
+        var initSwitch = SwitchCoordinator.ExecuteSwitchAsync(
+            CodexModeKind.ChatGptAccount, null, false, false, settings, env.CodexHome, env.AppData,
+            syncRealSystemProcesses: false).GetAwaiter().GetResult();
+        Assert(initSwitch.Success, initSwitch.Message);
+        AssertEq("exhausted1@example.com", initSwitch.UpdatedStatus.Account.Email);
+
+        var futureReset = DateTimeOffset.UtcNow.AddHours(3).ToUnixTimeSeconds();
+        var acc1Zero = new AccountQuotaSnapshot(100.0, futureReset, 50.0, null, false, "five_hour", DateTime.UtcNow);
+
+        var saved = CodexAuthVault.ListSavedAccounts(settings.SelectedChatGptAccountKey, env.AppData);
+        var key2 = saved.First(a => a.Email == "exhausted2@example.com").AccountKey;
+        var key3 = saved.First(a => a.Email == "plenty3@example.com").AccountKey;
+
+        var failover = SwitchCoordinator.CheckAndFailoverIfQuotaExhaustedAsync(
+            settings,
+            restartRunningDesktop: false,
+            env.CodexHome,
+            env.AppData,
+            syncRealSystemProcesses: false,
+            preObservedQuota: acc1Zero,
+            vaultAccountProber: (slotKey, _) =>
+            {
+                if (slotKey.Equals(key2, StringComparison.OrdinalIgnoreCase))
+                {
+                    return Task.FromResult<AccountQuotaSnapshot?>(
+                        new AccountQuotaSnapshot(100.0, futureReset, 40.0, null, false, "five_hour", DateTime.UtcNow));
+                }
+
+                if (slotKey.Equals(key3, StringComparison.OrdinalIgnoreCase))
+                {
+                    return Task.FromResult<AccountQuotaSnapshot?>(
+                        new AccountQuotaSnapshot(28.0, futureReset, 15.0, null, true, null, DateTime.UtcNow));
+                }
+
+                return Task.FromResult<AccountQuotaSnapshot?>(null);
+            }).GetAwaiter().GetResult();
+
+        Assert(failover.Triggered && failover.Switched, failover.Message);
+        Assert(failover.SwitchedToMode == CodexModeKind.ChatGptAccount, "应优先切换到仍有额度的保存账号");
+        AssertEq("plenty3@example.com", failover.Status.Account.Email);
+        AssertEq("ChatGPT · 5h 72%", failover.Status.BadgeShortText);
+    }
+
+    private static void AutoFailoverFallsBackToCustomGatewayWhenAllAccountsExhausted()
+    {
+        using var env = new TestEnv(SampleConfig);
+        var settings = new SwitcherSettings { PreferredGatewayProviderId = "company-gw" };
+
+        var f1 = Path.Combine(env.Root, "a1.json");
+        var f2 = Path.Combine(env.Root, "a2.json");
+        File.WriteAllText(f1, BuildChatGptAuthJson("zero1@example.com", "plus", "acc-z1"), new UTF8Encoding(false));
+        File.WriteAllText(f2, BuildChatGptAuthJson("zero2@example.com", "plus", "acc-z2"), new UTF8Encoding(false));
+
+        CodexAuthVault.TryImportAuthFile(f2, env.CodexHome, CodexModeKind.ChatGptAccount, env.AppData, out _, settings);
+        CodexAuthVault.TryImportAuthFile(f1, env.CodexHome, CodexModeKind.ChatGptAccount, env.AppData, out _, settings);
+
+        // Switch to ChatGPT account mode first (stashes [model_providers.*] into gateway-stash.json)
+        var toAcc = SwitchCoordinator.ExecuteSwitchAsync(
+            CodexModeKind.ChatGptAccount, null, false, false, settings, env.CodexHome, env.AppData,
+            syncRealSystemProcesses: false).GetAwaiter().GetResult();
+        Assert(toAcc.Success, toAcc.Message);
+        Assert(!env.ReadConfig().Contains("[model_providers.", StringComparison.Ordinal), "网关配置应已隔离收纳");
+
+        var futureReset = DateTimeOffset.UtcNow.AddHours(4).ToUnixTimeSeconds();
+        var zeroQuota = new AccountQuotaSnapshot(100.0, futureReset, 80.0, null, false, "five_hour", DateTime.UtcNow);
+
+        var failover = SwitchCoordinator.CheckAndFailoverIfQuotaExhaustedAsync(
+            settings,
+            restartRunningDesktop: false,
+            env.CodexHome,
+            env.AppData,
+            syncRealSystemProcesses: false,
+            preObservedQuota: zeroQuota,
+            vaultAccountProber: (_, _) => Task.FromResult<AccountQuotaSnapshot?>(zeroQuota),
+            gatewayProber: (prov, _) => Task.FromResult(new GatewayHealthSummary(
+                prov.Id,
+                prov.DisplayName,
+                prov.BaseUrl,
+                prov.EnvKey,
+                EnvKeyPresent: true,
+                EndpointReachable: prov.Id == "company-gw",
+                LatencyMs: 12,
+                StatusText: "连通正常"))).GetAwaiter().GetResult();
+
+        Assert(failover.Triggered && failover.Switched, failover.Message);
+        Assert(failover.SwitchedToMode == CodexModeKind.CustomGateway, "所有账号无额度时应自动切换到自定义网关");
+        AssertEq("company-gw", failover.TargetIdentifier);
+        AssertEq("company-gw", failover.Status.Config.ActiveProviderId);
+        Assert(env.ReadConfig().Contains("http://127.0.0.1:4000/v1", StringComparison.Ordinal), "config.toml 应恢复网关段");
+        Assert(!File.Exists(env.AuthPath), "切到网关后应收纳 auth.json");
+    }
+
+    private static void CliCheckQuotaFailoverSwitchesToGateway()
+    {
+        using var env = new TestEnv(SampleConfig);
+        var f1 = Path.Combine(env.Root, "cli-acc.json");
+        File.WriteAllText(f1, BuildChatGptAuthJson("cli-zero@example.com", "plus", "acc-cli"), new UTF8Encoding(false));
+
+        RunCli("--import-auth", f1, "--codex-home", env.CodexHome, "--appdata", env.AppData);
+        RunCli("--switch", "chatgpt", "--no-network-probe", "--codex-home", env.CodexHome, "--appdata", env.AppData);
+
+        // Write a session rollout event indicating 5h quota is 100% used (0% remaining)
+        var now = DateTime.UtcNow;
+        var dayDir = Path.Combine(env.CodexHome, "sessions", now.ToString("yyyy"), now.ToString("MM"), now.ToString("dd"));
+        Directory.CreateDirectory(dayDir);
+        var rolloutLine = JsonSerializer.Serialize(new
+        {
+            timestamp = now.AddSeconds(2).ToString("O"),
+            type = "event_msg",
+            payload = new
+            {
+                type = "token_count",
+                rate_limits = new
+                {
+                    limit_id = "codex",
+                    primary = new
+                    {
+                        used_percent = 100.0,
+                        window_minutes = 300,
+                        resets_at = DateTimeOffset.UtcNow.AddHours(2).ToUnixTimeSeconds()
+                    }
+                }
+            }
+        });
+        File.WriteAllText(Path.Combine(dayDir, "rollout-exhausted.jsonl"), rolloutLine + "\n", new UTF8Encoding(false));
+
+        var (code, json) = RunCli("--check-quota-failover", "--codex-home", env.CodexHome, "--appdata", env.AppData);
+        AssertEq(0, code);
+        using var doc = JsonDocument.Parse(json);
+        Assert(doc.RootElement.GetProperty("triggered").GetBoolean(), "应触发耗尽检测");
+        Assert(doc.RootElement.GetProperty("switched").GetBoolean(), "应成功切换");
+        AssertEq("gateway", doc.RootElement.GetProperty("switchedToMode").GetString());
+        AssertEq("company-gw", doc.RootElement.GetProperty("target").GetString());
     }
 
     private static void RealCodexCliValidatesSwitchedConfig()
@@ -493,7 +728,19 @@ internal static class TestProgram
             CodexModeKind.ChatGptAccount, null, false, false, settings, env.CodexHome, env.AppData,
             syncRealSystemProcesses: false).GetAwaiter().GetResult();
 
-        var status = switched.UpdatedStatus with { IsDesktopRunning = true };
+        var demoQuota = new AccountQuotaSnapshot(
+            FiveHourUsedPercent: 32.0,
+            FiveHourResetsAtUnix: DateTimeOffset.UtcNow.AddHours(3).ToUnixTimeSeconds(),
+            WeeklyUsedPercent: 24.0,
+            WeeklyResetsAtUnix: DateTimeOffset.UtcNow.AddDays(4).ToUnixTimeSeconds(),
+            OrdinaryUsageAllowed: true,
+            RateLimitReachedType: null,
+            SampledAtUtc: DateTime.UtcNow);
+        var status = switched.UpdatedStatus with
+        {
+            IsDesktopRunning = true,
+            ActiveQuota = demoQuota
+        };
         var palette = SwitcherPalette.Dark;
 
         using var badge = new ModeBadgeForm();

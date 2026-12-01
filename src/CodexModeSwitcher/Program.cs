@@ -67,12 +67,48 @@ internal static class Program
             writer.WriteLine("CodexModeSwitcher - Codex 桌面端模式切换工具");
             writer.WriteLine("用法:");
             writer.WriteLine("  CodexModeSwitcher.exe                         启动托盘与桌面悬浮胶囊界面");
-            writer.WriteLine("  CodexModeSwitcher.exe --status                输出当前模式与网关/账号健康状态 JSON");
+            writer.WriteLine("  CodexModeSwitcher.exe --status                输出当前模式、5h 额度与网关/账号健康状态 JSON");
             writer.WriteLine("  CodexModeSwitcher.exe --switch chatgpt        切换到 ChatGPT 登录账号模式（自动退出 cc-switch 并彻底隔离网关）");
             writer.WriteLine("  CodexModeSwitcher.exe --switch <provider-id>  切换到指定自定义网关 (如 custom / company-gw)");
             writer.WriteLine("  CodexModeSwitcher.exe --toggle                在 ChatGPT 账号与默认网关间翻转");
+            writer.WriteLine("  CodexModeSwitcher.exe --check-quota-failover  检测当前账号 5h 额度，为 0 时自动切换到可用账号或网关");
             writer.WriteLine("  CodexModeSwitcher.exe --import-auth <file>    导入新账号 auth.json 到多账号列表");
             writer.WriteLine("  CodexModeSwitcher.exe --repair-sessions       解锁所有旧对话并清理跨账号加密块");
+            return 0;
+        }
+
+        if (options.CheckQuotaFailover)
+        {
+            var isIsolated = !string.IsNullOrWhiteSpace(options.CodexHome);
+            var failover = await SwitchCoordinator.CheckAndFailoverIfQuotaExhaustedAsync(
+                settings,
+                restartRunningDesktop: options.RestartDesktop,
+                options.CodexHome,
+                options.AppDataRoot,
+                syncRealSystemProcesses: !isIsolated).ConfigureAwait(false);
+
+            try
+            {
+                writer.WriteLine(JsonSerializer.Serialize(new
+                {
+                    triggered = failover.Triggered,
+                    switched = failover.Switched,
+                    switchedToMode = failover.SwitchedToMode switch
+                    {
+                        CodexModeKind.CustomGateway => "gateway",
+                        CodexModeKind.ChatGptAccount => "chatgpt",
+                        _ => null
+                    },
+                    target = failover.TargetIdentifier,
+                    message = failover.Message,
+                    activeMode = failover.Status.Config.ActiveMode == CodexModeKind.CustomGateway ? "gateway" : "chatgpt",
+                    activeProviderId = failover.Status.Config.ActiveProviderId
+                }, jsonOptions));
+            }
+            catch
+            {
+            }
+
             return 0;
         }
 
@@ -146,7 +182,8 @@ internal static class Program
                 settings,
                 options.CodexHome,
                 options.AppDataRoot,
-                probeNetwork: !options.SkipNetworkProbe).ConfigureAwait(false);
+                probeNetwork: !options.SkipNetworkProbe,
+                probeQuotaLive: !options.SkipQuotaProbe).ConfigureAwait(false);
 
             var payload = new
             {
@@ -157,6 +194,7 @@ internal static class Program
                 codexHome = report.Config.CodexHome,
                 isDesktopRunning = report.IsDesktopRunning,
                 isHealthy = report.IsCurrentModeHealthy,
+                autoFailoverOnQuotaZero = settings.AutoFailoverOnQuotaZero,
                 account = new
                 {
                     report.Account.IsLoggedIn,
@@ -166,6 +204,17 @@ internal static class Program
                     report.Account.HasVaultBackup,
                     savedAccountsCount = report.Account.SavedAccounts?.Count ?? 0,
                     report.Account.StatusText
+                },
+                quota = report.ActiveQuota is null ? null : new
+                {
+                    fiveHourRemainingPercent = Math.Round(report.ActiveQuota.EffectiveFiveHourRemainingPercent, 1),
+                    fiveHourUsedPercent = Math.Round(report.ActiveQuota.FiveHourUsedPercent, 1),
+                    fiveHourResetsAtUnix = report.ActiveQuota.FiveHourResetsAtUnix,
+                    weeklyRemainingPercent = report.ActiveQuota.EffectiveWeeklyRemainingPercent.HasValue
+                        ? Math.Round(report.ActiveQuota.EffectiveWeeklyRemainingPercent.Value, 1)
+                        : (double?)null,
+                    isQuotaExhausted = report.ActiveQuota.IsQuotaExhausted,
+                    summary = report.ActiveQuota.FormatDetailedSummary()
                 },
                 gateways = report.Gateways.Select(g => new
                 {
@@ -272,15 +321,17 @@ internal sealed class CliOptions
     public bool StatusOnly { get; private set; }
     public bool Toggle { get; private set; }
     public bool RepairSessions { get; private set; }
+    public bool CheckQuotaFailover { get; private set; }
     public string? SwitchTarget { get; private set; }
     public string? ImportAuthPath { get; private set; }
     public bool RestartDesktop { get; private set; }
     public bool SkipNetworkProbe { get; private set; }
+    public bool SkipQuotaProbe { get; private set; }
     public bool CliValidate { get; private set; }
     public string? CodexHome { get; private set; }
     public string? AppDataRoot { get; private set; }
 
-    public bool IsCliCommand => ShowHelp || StatusOnly || Toggle || RepairSessions
+    public bool IsCliCommand => ShowHelp || StatusOnly || Toggle || RepairSessions || CheckQuotaFailover
         || !string.IsNullOrWhiteSpace(SwitchTarget)
         || !string.IsNullOrWhiteSpace(ImportAuthPath);
 
@@ -307,6 +358,10 @@ internal sealed class CliOptions
             {
                 opts.RepairSessions = true;
             }
+            else if (arg.Equals("--check-quota-failover", StringComparison.OrdinalIgnoreCase))
+            {
+                opts.CheckQuotaFailover = true;
+            }
             else if (arg.Equals("--switch", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Count)
             {
                 opts.SwitchTarget = args[++i];
@@ -322,6 +377,10 @@ internal sealed class CliOptions
             else if (arg.Equals("--no-network-probe", StringComparison.OrdinalIgnoreCase))
             {
                 opts.SkipNetworkProbe = true;
+            }
+            else if (arg.Equals("--no-quota-probe", StringComparison.OrdinalIgnoreCase))
+            {
+                opts.SkipQuotaProbe = true;
             }
             else if (arg.Equals("--cli-validate", StringComparison.OrdinalIgnoreCase))
             {

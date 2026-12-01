@@ -19,6 +19,7 @@ internal sealed class SwitcherFlyoutForm : Form
         GatewayCard,
         GatewayCycle,
         AutoRestart,
+        AutoQuotaFailover,
         ImportAuth,
         RestartDesktop
     }
@@ -36,11 +37,13 @@ internal sealed class SwitcherFlyoutForm : Form
     private Rectangle _gatewayCardRect;
     private Rectangle _gatewayCycleRect;
     private Rectangle _autoRestartRect;
+    private Rectangle _autoFailoverRect;
     private Rectangle _loginBtnRect;
     private Rectangle _restartBtnRect;
 
     private HoverZone _hoverZone = HoverZone.None;
     private bool _autoRestartChecked = true;
+    private bool _autoFailoverChecked = true;
 
     private int _cachedFontDpi;
     private Font? _titleFont;
@@ -67,6 +70,7 @@ internal sealed class SwitcherFlyoutForm : Form
     public event EventHandler? BrowserLoginRequested;
     public event EventHandler? RestartDesktopRequested;
     public event EventHandler<bool>? AutoRestartChanged;
+    public event EventHandler<bool>? AutoFailoverChanged;
 
     [System.ComponentModel.Browsable(false)]
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
@@ -97,6 +101,7 @@ internal sealed class SwitcherFlyoutForm : Form
         _palette = palette;
         _isBusy = isBusy;
         _autoRestartChecked = settings.AutoRestartDesktop;
+        _autoFailoverChecked = settings.AutoFailoverOnQuotaZero;
         if (feedbackMessage is not null)
         {
             _bannerFeedback = feedbackMessage;
@@ -256,6 +261,9 @@ internal sealed class SwitcherFlyoutForm : Form
         y += cardH + gap;
 
         _autoRestartRect = new Rectangle(pad, y, w - (2 * pad), checkH);
+        y += checkH + ScalePx(4);
+
+        _autoFailoverRect = new Rectangle(pad, y, w - (2 * pad), checkH);
         y += checkH + ScalePx(8);
 
         var btnGap = ScalePx(8);
@@ -286,6 +294,7 @@ internal sealed class SwitcherFlyoutForm : Form
         if (!_gatewayCycleRect.IsEmpty && _gatewayCycleRect.Contains(pt)) return HoverZone.GatewayCycle;
         if (_gatewayCardRect.Contains(pt) && GetSelectedGateway() is not null) return HoverZone.GatewayCard;
         if (_autoRestartRect.Contains(pt)) return HoverZone.AutoRestart;
+        if (_autoFailoverRect.Contains(pt)) return HoverZone.AutoQuotaFailover;
         if (_loginBtnRect.Contains(pt)) return HoverZone.ImportAuth;
         if (_restartBtnRect.Contains(pt)) return HoverZone.RestartDesktop;
         return HoverZone.None;
@@ -358,6 +367,12 @@ internal sealed class SwitcherFlyoutForm : Form
             case HoverZone.AutoRestart:
                 _autoRestartChecked = !_autoRestartChecked;
                 AutoRestartChanged?.Invoke(this, _autoRestartChecked);
+                Invalidate();
+                break;
+
+            case HoverZone.AutoQuotaFailover:
+                _autoFailoverChecked = !_autoFailoverChecked;
+                AutoFailoverChanged?.Invoke(this, _autoFailoverChecked);
                 Invalidate();
                 break;
 
@@ -444,7 +459,7 @@ internal sealed class SwitcherFlyoutForm : Form
 
         // Card 1: ChatGPT Login Account + [切换账号 ▾] button
         var isAccountActive = _status?.Config.ActiveMode == CodexModeKind.ChatGptAccount;
-        var accountSub = _status?.Account.StatusText ?? "正在读取登录状态…";
+        var accountSub = BuildAccountCardSubtitle();
         DrawModeCard(
             g,
             _accountCardRect,
@@ -502,8 +517,9 @@ internal sealed class SwitcherFlyoutForm : Form
                 accentOutline: false);
         }
 
-        // Auto-restart checkbox row
+        // Auto-restart & Quota zero auto-failover checkbox rows
         DrawCheckboxRow(g, _autoRestartRect, "切换后自动重启运行中的 Codex 桌面端", _autoRestartChecked, _bodyFont!);
+        DrawCheckboxRow(g, _autoFailoverRect, "5小时额度为 0 时自动切换可用账号或网关", _autoFailoverChecked, _bodyFont!);
 
         // Footer action buttons
         var highlightLogin = _status is { Account.HasVaultBackup: false, Account.IsLoggedIn: false }
@@ -745,5 +761,24 @@ internal sealed class SwitcherFlyoutForm : Form
         }
 
         return $"{desktopText} · 已彻底隔离网关配置";
+    }
+
+    private string BuildAccountCardSubtitle()
+    {
+        if (_status is null)
+        {
+            return "正在读取登录状态…";
+        }
+
+        var quota = _status.ActiveQuota ?? CodexQuotaService.GetCachedQuota(_status.Account.SelectedAccountKey);
+        if (quota is null)
+        {
+            return _status.Account.StatusText;
+        }
+
+        var who = !string.IsNullOrWhiteSpace(_status.Account.Email)
+            ? _status.Account.Email
+            : "已登录";
+        return $"{who} · {quota.FormatDetailedSummary()}";
     }
 }

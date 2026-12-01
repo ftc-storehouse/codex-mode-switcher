@@ -1410,6 +1410,26 @@ internal static class CodexConfigService
             return npmVendorExe;
         }
 
+        // Also check Windows Store Codex Desktop bundled codex.exe if running or installed
+        try
+        {
+            var winApps = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "WindowsApps");
+            if (Directory.Exists(winApps))
+            {
+                var bundled = Directory.EnumerateDirectories(winApps, "OpenAI.Codex_*", SearchOption.TopDirectoryOnly)
+                    .OrderByDescending(d => d, StringComparer.OrdinalIgnoreCase)
+                    .Select(d => Path.Combine(d, "app", "resources", "codex.exe"))
+                    .FirstOrDefault(File.Exists);
+                if (bundled is not null)
+                {
+                    return bundled;
+                }
+            }
+        }
+        catch
+        {
+        }
+
         var npmCmd = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
             "npm",
