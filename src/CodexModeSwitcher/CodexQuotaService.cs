@@ -13,7 +13,8 @@ internal sealed record AccountQuotaSnapshot(
     long? WeeklyResetsAtUnix,
     bool? OrdinaryUsageAllowed,
     string? RateLimitReachedType,
-    DateTime SampledAtUtc)
+    DateTime SampledAtUtc,
+    bool IsAuthoritativeLive = false)
 {
     private static bool HasWindowReset(long? resetsAtUnix) =>
         resetsAtUnix is { } reset && reset <= DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -22,12 +23,12 @@ internal sealed record AccountQuotaSnapshot(
 
     public double? EffectiveFiveHourRemainingPercent =>
         FiveHourUsedPercent.HasValue
-            ? (IsFiveHourWindowResetNow ? 100.0 : 100.0 - FiveHourUsedPercent.Value)
+            ? (IsFiveHourWindowResetNow ? 100.0 : Math.Clamp(100.0 - FiveHourUsedPercent.Value, 0.0, 100.0))
             : null;
 
     public double? EffectiveWeeklyRemainingPercent =>
         WeeklyUsedPercent.HasValue
-            ? (HasWindowReset(WeeklyResetsAtUnix) ? 100.0 : 100.0 - WeeklyUsedPercent.Value)
+            ? (HasWindowReset(WeeklyResetsAtUnix) ? 100.0 : Math.Clamp(100.0 - WeeklyUsedPercent.Value, 0.0, 100.0))
             : null;
 
     public bool IsQuotaExhausted
@@ -39,13 +40,34 @@ internal sealed record AccountQuotaSnapshot(
                 return true;
             }
 
-            return !IsFiveHourWindowResetNow
-                && !HasWindowReset(WeeklyResetsAtUnix)
-                && (OrdinaryUsageAllowed == false || !string.IsNullOrWhiteSpace(RateLimitReachedType));
+            if (IsFiveHourWindowResetNow || HasWindowReset(WeeklyResetsAtUnix))
+            {
+                return false;
+            }
+
+            // Error-only rollout snapshots without window numbers expire after 5 hours so they cannot stick forever.
+            if (FiveHourUsedPercent is null
+                && WeeklyUsedPercent is null
+                && FiveHourResetsAtUnix is null
+                && WeeklyResetsAtUnix is null
+                && (DateTime.UtcNow - SampledAtUtc) >= TimeSpan.FromHours(5))
+            {
+                return false;
+            }
+
+            return OrdinaryUsageAllowed == false || !string.IsNullOrWhiteSpace(RateLimitReachedType);
         }
     }
 
-    public string FormatCompactBadgeSuffix() => $"5h {FormatRemaining(EffectiveFiveHourRemainingPercent)}";
+    public string FormatCompactBadgeSuffix()
+    {
+        if (EffectiveFiveHourRemainingPercent is > 0 && EffectiveWeeklyRemainingPercent <= 0)
+        {
+            return $"5h {FormatRemaining(EffectiveFiveHourRemainingPercent)} · 周 0%";
+        }
+
+        return $"5h {FormatRemaining(EffectiveFiveHourRemainingPercent)}";
+    }
 
     private static string FormatRemaining(double? percent) =>
         percent is null ? "未知" : percent is > 0 and < 1 ? "<1%" : $"{percent:0}%";
@@ -74,8 +96,8 @@ internal sealed record AccountQuotaSnapshot(
 
 internal static class CodexQuotaService
 {
-    private const int TailScanBytes = 192 * 1024;
-    private const int RecentRolloutFileCount = 8;
+    private const int TailScanBytes = 256 * 1024;
+    private const int FallbackRolloutFileCount = 24;
     private static readonly ConcurrentDictionary<string, AccountQuotaSnapshot> CachedQuotasBySlot = new(StringComparer.OrdinalIgnoreCase);
 
     public static AccountQuotaSnapshot? GetCachedQuota(string? accountKey)
@@ -92,17 +114,53 @@ internal static class CodexQuotaService
     {
         return string.IsNullOrWhiteSpace(accountKey)
             ? snapshot
-            : CachedQuotasBySlot.AddOrUpdate(accountKey, snapshot,
-                (_, cached) => cached.SampledAtUtc >= snapshot.SampledAtUtc ? cached : snapshot);
+            : CachedQuotasBySlot.AddOrUpdate(accountKey, snapshot, (_, cached) => MergeQuotaSnapshots(cached, snapshot));
+    }
+
+    private static AccountQuotaSnapshot MergeQuotaSnapshots(AccountQuotaSnapshot cached, AccountQuotaSnapshot incoming)
+    {
+        // Authoritative live `codex app-server` probe always supersedes non-live rollout snapshots
+        // (even if a rollout line had slight clock skew), and newer live probes replace older ones.
+        if (incoming.IsAuthoritativeLive)
+        {
+            return !cached.IsAuthoritativeLive || incoming.SampledAtUtc >= cached.SampledAtUtc
+                ? incoming
+                : cached;
+        }
+
+        if (incoming.SampledAtUtc < cached.SampledAtUtc)
+        {
+            return cached;
+        }
+
+        // Cross-account window fingerprint protection:
+        // If we already verified live quota for this account (`!cached.IsQuotaExhausted`) with a known active 5h reset window,
+        // reject a non-live rollout exhaustion event whose 5h reset timestamp belongs to a different account's window
+        // (e.g. an in-flight background turn from a previous account finishing shortly after switching).
+        if (cached.IsAuthoritativeLive
+            && !cached.IsQuotaExhausted
+            && !cached.IsFiveHourWindowResetNow
+            && cached.FiveHourResetsAtUnix is { } cachedReset
+            && incoming.IsQuotaExhausted
+            && (incoming.FiveHourResetsAtUnix is not { } incomingReset || Math.Abs(incomingReset - cachedReset) > 120)
+            && (incoming.SampledAtUtc - cached.SampledAtUtc) < TimeSpan.FromMinutes(3))
+        {
+            return cached;
+        }
+
+        return incoming;
     }
 
     /// <summary>
     /// Reads the latest account quota snapshot from recent `.jsonl` rollouts in `codexHome/sessions`,
     /// ignoring events older than `minEventTimestampUtc` (e.g. events generated before the most recent account switch).
+    /// Note: Windows NTFS keeps `File.GetLastWriteTimeUtc` frozen at creation time while `codex` holds an open write handle,
+    /// so we NEVER skip or break early based on `LastWriteTimeUtc`; we compare actual JSON event timestamps inside each file's tail.
     /// </summary>
     public static AccountQuotaSnapshot? TryReadLatestQuotaFromRollouts(
         string codexHome,
-        DateTime? minEventTimestampUtc = null)
+        DateTime? minEventTimestampUtc = null,
+        IEnumerable<string>? priorityRolloutPaths = null)
     {
         var sessionsRoot = Path.Combine(codexHome, "sessions");
         if (!Directory.Exists(sessionsRoot))
@@ -110,8 +168,20 @@ internal static class CodexQuotaService
             return null;
         }
 
+        var candidateFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (priorityRolloutPaths is not null)
+        {
+            foreach (var p in priorityRolloutPaths)
+            {
+                if (!string.IsNullOrWhiteSpace(p) && File.Exists(p))
+                {
+                    candidateFiles.Add(p);
+                }
+            }
+        }
+
         var candidateDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var dt in new[] { DateTime.Now, DateTime.UtcNow, DateTime.Now.AddDays(-1) })
+        foreach (var dt in new[] { DateTime.Now, DateTime.UtcNow, DateTime.Now.AddDays(-1), DateTime.UtcNow.AddDays(-1) })
         {
             var dayDir = Path.Combine(
                 sessionsRoot,
@@ -127,23 +197,29 @@ internal static class CodexQuotaService
         AccountQuotaSnapshot? latest = null;
         try
         {
-            var files = candidateDirs.Count > 0
-                ? candidateDirs.SelectMany(d => Directory.EnumerateFiles(d, "*.jsonl", SearchOption.TopDirectoryOnly))
-                : Directory.EnumerateFiles(sessionsRoot, "*.jsonl", SearchOption.AllDirectories);
-
-            var recentFiles = files
-                .Select(path => (Path: path, WriteUtc: File.GetLastWriteTimeUtc(path)))
-                .OrderByDescending(file => file.WriteUtc)
-                .Take(RecentRolloutFileCount);
-            foreach (var file in recentFiles)
+            if (candidateDirs.Count > 0)
             {
-                var oldestRelevantTime = latest?.SampledAtUtc ?? minEventTimestampUtc;
-                if (oldestRelevantTime.HasValue && file.WriteUtc < oldestRelevantTime.Value.AddSeconds(-2))
+                foreach (var dir in candidateDirs)
                 {
-                    break;
+                    foreach (var file in Directory.EnumerateFiles(dir, "*.jsonl", SearchOption.TopDirectoryOnly))
+                    {
+                        candidateFiles.Add(file);
+                    }
                 }
+            }
+            else
+            {
+                foreach (var file in Directory.EnumerateFiles(sessionsRoot, "*.jsonl", SearchOption.AllDirectories)
+                             .OrderByDescending(SafeGetMostRecentFileTimeUtc)
+                             .Take(FallbackRolloutFileCount))
+                {
+                    candidateFiles.Add(file);
+                }
+            }
 
-                var snapshot = TryParseLatestQuotaFromRolloutFile(file.Path, minEventTimestampUtc);
+            foreach (var filePath in candidateFiles)
+            {
+                var snapshot = TryParseLatestQuotaFromRolloutFile(filePath, minEventTimestampUtc);
                 if (snapshot is not null && (latest is null || snapshot.SampledAtUtc > latest.SampledAtUtc))
                 {
                     latest = snapshot;
@@ -155,6 +231,20 @@ internal static class CodexQuotaService
         }
 
         return latest;
+    }
+
+    private static DateTime SafeGetMostRecentFileTimeUtc(string path)
+    {
+        try
+        {
+            var write = File.GetLastWriteTimeUtc(path);
+            var create = File.GetCreationTimeUtc(path);
+            return write >= create ? write : create;
+        }
+        catch
+        {
+            return DateTime.MinValue;
+        }
     }
 
     internal static AccountQuotaSnapshot? TryParseLatestQuotaFromRolloutFile(
@@ -266,7 +356,7 @@ internal static class CodexQuotaService
                 return false;
             }
 
-            return TryParseRateLimitSnapshotElement(rl, ordinaryAllowed: null, eventUtc, out snapshot);
+            return TryParseRateLimitSnapshotElement(rl, ordinaryAllowed: null, eventUtc, isAuthoritativeLive: false, out snapshot);
         }
         catch
         {
@@ -283,18 +373,32 @@ internal static class CodexQuotaService
         try
         {
             using var doc = JsonDocument.Parse(jsonLine);
-            if (!TryReadRolloutEvent(doc.RootElement, minEventTimestampUtc, out timestampUtc, out var payload)
-                || ReadString(payload, "type") != "error")
+            if (!TryReadRolloutEvent(doc.RootElement, minEventTimestampUtc, out timestampUtc, out var payload))
             {
                 return false;
             }
 
-            var errorType = ReadString(payload, "codex_error_info");
-            var message = ReadString(payload, "message");
-            return errorType is "usage_limit_exceeded" or "usageLimitExceeded"
-                || (errorType is null
-                    && (message?.StartsWith("usage_limit_reached", StringComparison.OrdinalIgnoreCase) == true
-                        || message?.StartsWith("You've hit your usage limit", StringComparison.OrdinalIgnoreCase) == true));
+            var payloadType = ReadString(payload, "type");
+            if (payloadType == "error")
+            {
+                var errorType = ReadString(payload, "codex_error_info");
+                var message = ReadString(payload, "message");
+                return errorType is "usage_limit_exceeded" or "usageLimitExceeded"
+                    || (errorType is null
+                        && (message?.StartsWith("usage_limit_reached", StringComparison.OrdinalIgnoreCase) == true
+                            || message?.StartsWith("You've hit your usage limit", StringComparison.OrdinalIgnoreCase) == true
+                            || message?.StartsWith("You\u2019ve hit your usage limit", StringComparison.OrdinalIgnoreCase) == true));
+            }
+
+            if (payloadType == "task_complete"
+                && payload.TryGetProperty("error", out var taskErr)
+                && taskErr.ValueKind == JsonValueKind.Object)
+            {
+                var errorType = ReadString(taskErr, "codex_error_info");
+                return errorType is "usage_limit_exceeded" or "usageLimitExceeded";
+            }
+
+            return false;
         }
         catch
         {
@@ -370,7 +474,7 @@ internal static class CodexQuotaService
         psi.Environment["CODEX_HOME"] = codexHome;
 
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        cts.CancelAfter(TimeSpan.FromSeconds(6));
+        cts.CancelAfter(TimeSpan.FromSeconds(10));
 
         Process? proc = null;
         try
@@ -381,7 +485,7 @@ internal static class CodexQuotaService
                 return null;
             }
 
-            const string initReq = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"codex-mode-switcher\",\"version\":\"0.2.1\"}}}";
+            const string initReq = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"codex-mode-switcher\",\"version\":\"0.2.2\"}}}";
             const string initNotif = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}";
             const string readReq = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"account/rateLimits/read\",\"params\":{\"excludeResetCreditDetails\":true}}";
 
@@ -390,7 +494,7 @@ internal static class CodexQuotaService
             await proc.StandardInput.WriteLineAsync(readReq.AsMemory(), cts.Token).ConfigureAwait(false);
             await proc.StandardInput.FlushAsync(cts.Token).ConfigureAwait(false);
 
-            for (var lineCount = 0; lineCount < 25 && !cts.IsCancellationRequested; lineCount++)
+            for (var lineCount = 0; lineCount < 80 && !cts.IsCancellationRequested; lineCount++)
             {
                 var line = await proc.StandardOutput.ReadLineAsync(cts.Token).ConfigureAwait(false);
                 if (line is null)
@@ -513,13 +617,13 @@ internal static class CodexQuotaService
             if (result.TryGetProperty("rateLimitsByLimitId", out var byId)
                 && byId.ValueKind == JsonValueKind.Object
                 && byId.TryGetProperty("codex", out var codexBucket)
-                && TryParseRateLimitSnapshotElement(codexBucket, ordinaryAllowed, sampledAtUtc, out snapshot))
+                && TryParseRateLimitSnapshotElement(codexBucket, ordinaryAllowed, sampledAtUtc, isAuthoritativeLive: true, out snapshot))
             {
                 return true;
             }
 
             return result.TryGetProperty("rateLimits", out var singleRl)
-                && TryParseRateLimitSnapshotElement(singleRl, ordinaryAllowed, sampledAtUtc, out snapshot);
+                && TryParseRateLimitSnapshotElement(singleRl, ordinaryAllowed, sampledAtUtc, isAuthoritativeLive: true, out snapshot);
         }
         catch
         {
@@ -531,6 +635,7 @@ internal static class CodexQuotaService
         JsonElement rl,
         bool? ordinaryAllowed,
         DateTime sampledAtUtc,
+        bool isAuthoritativeLive,
         out AccountQuotaSnapshot? snapshot)
     {
         snapshot = null;
@@ -567,7 +672,8 @@ internal static class CodexQuotaService
             weekly?.ResetsAtUnix,
             ordinaryAllowed,
             reachedType,
-            sampledAtUtc);
+            sampledAtUtc,
+            IsAuthoritativeLive: isAuthoritativeLive);
         return true;
     }
 

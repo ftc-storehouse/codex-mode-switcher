@@ -31,6 +31,7 @@ internal sealed class SwitcherSettings
     public bool ShowWindowBadge { get; set; } = true;
     public string PreferredGatewayProviderId { get; set; } = "company-gw";
     public string? SelectedChatGptAccountKey { get; set; }
+    public DateTime? LastAccountOrModeSwitchUtc { get; set; }
     public BadgeAnchorCorner BadgeAnchor { get; set; } = BadgeAnchorCorner.TitleBarRight;
     public double BadgeOffsetXDip { get; set; } = DefaultTitleBarRightOffsetDip;
     public double BadgeOffsetYDip { get; set; } = DefaultTitleBarVerticalOffsetDip;

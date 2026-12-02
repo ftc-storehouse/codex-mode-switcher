@@ -81,6 +81,8 @@ internal static class TestProgram
         Run("额度解析：JSONL 与 app-server 5h/周额度及窗口重置判定", QuotaParsingFromRolloutAndAppServer);
         Run("额度解析：会话日志的空限额字段和普通文本不会误报 0%", RolloutQuotaIgnoresUnrelatedLimitMarkers);
         Run("额度来源：跳过没有额度的新会话，缓存保留较新的结果", QuotaUsesLatestAvailableSample);
+        Run("额度来源：NTFS 长连接冻结 LastWriteTimeUtc 时仍读取最新活跃会话而非旧 0%", QuotaReadsOpenHandleRolloutDespiteFrozenLastWriteTime);
+        Run("跨账号隔离：重启或 CLI 调用后不把旧账号 0% 会话归给新账号，且拦截异窗口在途 0%", CrossAccountSwitchPersistsCutoffAndBlocksForeignZeroWindow);
         Run("额度解析：按窗口时长和账号额度桶识别 5h 与周额度", QuotaRequiresTheAccountWindow);
         Run("额度耗尽自动切换：优先切到剩余 5h 额度最高的保存账号", AutoFailoverSwitchesToHighestQuotaAccount);
         Run("额度耗尽自动切换：所有账号均无额度时自动回退可用网关", AutoFailoverFallsBackToCustomGatewayWhenAllAccountsExhausted);
@@ -544,6 +546,132 @@ internal static class TestProgram
         CodexQuotaService.UpdateCachedQuota(key, live);
         CodexQuotaService.UpdateCachedQuota(key, quota);
         AssertEq(live, CodexQuotaService.GetCachedQuota(key));
+    }
+
+    private static void QuotaReadsOpenHandleRolloutDespiteFrozenLastWriteTime()
+    {
+        using var env = new TestEnv(null);
+        var now = DateTime.UtcNow;
+        var dir = Path.Combine(env.CodexHome, "sessions", now.ToString("yyyy"), now.ToString("MM"), now.ToString("dd"));
+        Directory.CreateDirectory(dir);
+        var futureReset = DateTimeOffset.UtcNow.AddHours(3).ToUnixTimeSeconds();
+
+        // Closed session from an earlier exhausted account has a NEWER NTFS LastWriteTimeUtc (now - 10s), reporting 0% remaining
+        var closedExhausted = Path.Combine(dir, "rollout-closed-zero.jsonl");
+        File.WriteAllText(closedExhausted, JsonSerializer.Serialize(new
+        {
+            timestamp = now.AddSeconds(-10).ToString("O"),
+            type = "event_msg",
+            payload = new
+            {
+                type = "token_count",
+                rate_limits = new
+                {
+                    limit_id = "codex",
+                    primary = new { used_percent = 100.0, window_minutes = 300, resets_at = futureReset }
+                }
+            }
+        }) + "\n");
+        File.SetLastWriteTimeUtc(closedExhausted, now.AddSeconds(-10));
+
+        // Open active session has a FROZEN NTFS LastWriteTimeUtc from 30 minutes ago,
+        // but contains a NEWER JSON event (now - 1s) showing 75% remaining!
+        var openActive = Path.Combine(dir, "rollout-open-active.jsonl");
+        File.WriteAllText(openActive, JsonSerializer.Serialize(new
+        {
+            timestamp = now.AddSeconds(-1).ToString("O"),
+            type = "event_msg",
+            payload = new
+            {
+                type = "token_count",
+                rate_limits = new
+                {
+                    limit_id = "codex",
+                    primary = new { used_percent = 25.0, window_minutes = 300, resets_at = futureReset }
+                }
+            }
+        }) + "\n");
+        File.SetLastWriteTimeUtc(openActive, now.AddMinutes(-30));
+
+        var quota = CodexQuotaService.TryReadLatestQuotaFromRollouts(env.CodexHome, now.AddMinutes(-5));
+        Assert(quota is not null && !quota.IsQuotaExhausted, "不应被 LastWriteTimeUtc 较新的旧 0% 文件遮蔽");
+        AssertEq(75.0, quota!.EffectiveFiveHourRemainingPercent);
+    }
+
+    private static void CrossAccountSwitchPersistsCutoffAndBlocksForeignZeroWindow()
+    {
+        using var env = new TestEnv(SampleConfig);
+        var f1 = Path.Combine(env.Root, "acc-zero.json");
+        var f2 = Path.Combine(env.Root, "acc-healthy.json");
+        File.WriteAllText(f1, BuildChatGptAuthJson("zero@example.com", "plus", "acc-z"), new UTF8Encoding(false));
+        File.WriteAllText(f2, BuildChatGptAuthJson("healthy@example.com", "plus", "acc-h"), new UTF8Encoding(false));
+
+        var settings = SwitcherSettings.Load(env.AppData);
+        CodexAuthVault.TryImportAuthFile(f2, env.CodexHome, CodexModeKind.ChatGptAccount, env.AppData, out _, settings);
+        CodexAuthVault.TryImportAuthFile(f1, env.CodexHome, CodexModeKind.ChatGptAccount, env.AppData, out _, settings);
+        SwitchCoordinator.ExecuteSwitchAsync(
+            CodexModeKind.ChatGptAccount, null, false, false, settings, env.CodexHome, env.AppData,
+            syncRealSystemProcesses: false).GetAwaiter().GetResult();
+
+        // Account 1 writes 0% remaining into sessions
+        var eventBeforeSwitch = DateTime.UtcNow;
+        var dayDir = Path.Combine(env.CodexHome, "sessions", eventBeforeSwitch.ToString("yyyy"), eventBeforeSwitch.ToString("MM"), eventBeforeSwitch.ToString("dd"));
+        Directory.CreateDirectory(dayDir);
+        var resetA = DateTimeOffset.UtcNow.AddHours(3).ToUnixTimeSeconds();
+        File.WriteAllText(Path.Combine(dayDir, "rollout-a.jsonl"), JsonSerializer.Serialize(new
+        {
+            timestamp = eventBeforeSwitch.ToString("O"),
+            type = "event_msg",
+            payload = new
+            {
+                type = "token_count",
+                rate_limits = new
+                {
+                    limit_id = "codex",
+                    primary = new { used_percent = 100.0, window_minutes = 300, resets_at = resetA }
+                }
+            }
+        }) + "\n");
+
+        Thread.Sleep(25);
+
+        // User switches to Account 2
+        var saved = CodexAuthVault.ListSavedAccounts(settings.SelectedChatGptAccountKey, env.AppData);
+        var healthySlot = saved.First(a => a.Email == "healthy@example.com");
+        Assert(CodexAuthVault.TrySelectSavedAccount(healthySlot.AccountKey, env.CodexHome, settings, env.AppData, out _), "切换到 healthy 账号");
+
+        // Simulate app restart (reloading settings from disk, no live probe yet): Account 1's 0% rollout must NOT leak onto Account 2!
+        var reloadedSettings = SwitcherSettings.Load(env.AppData);
+        var statusAfterRestart = SwitchCoordinator.QueryStatusAsync(
+            reloadedSettings, env.CodexHome, env.AppData, probeNetwork: false, probeQuotaLive: false).GetAwaiter().GetResult();
+        Assert(statusAfterRestart.ActiveQuota is null, "切号并重启后不应读取切号前旧账号的 0% 日志");
+
+        // Authoritative live probe for Account 2 records 70% remaining with reset window resetB (differs from resetA by > 10 minutes)
+        var resetB = resetA - 900;
+        var liveHealthy = new AccountQuotaSnapshot(
+            FiveHourUsedPercent: 30.0,
+            FiveHourResetsAtUnix: resetB,
+            WeeklyUsedPercent: 20.0,
+            WeeklyResetsAtUnix: null,
+            OrdinaryUsageAllowed: true,
+            RateLimitReachedType: null,
+            SampledAtUtc: DateTime.UtcNow,
+            IsAuthoritativeLive: true);
+        CodexQuotaService.UpdateCachedQuota(healthySlot.AccountKey, liveHealthy);
+
+        // An in-flight turn from Account 1 finishes 1 second later and flushes 0% (with Account 1's resetA)
+        var foreignZero = new AccountQuotaSnapshot(
+            FiveHourUsedPercent: 100.0,
+            FiveHourResetsAtUnix: resetA,
+            WeeklyUsedPercent: 86.0,
+            WeeklyResetsAtUnix: null,
+            OrdinaryUsageAllowed: false,
+            RateLimitReachedType: "rate_limit_reached",
+            SampledAtUtc: DateTime.UtcNow.AddSeconds(1),
+            IsAuthoritativeLive: false);
+        var merged = CodexQuotaService.UpdateCachedQuota(healthySlot.AccountKey, foreignZero);
+        AssertEq(70.0, merged.EffectiveFiveHourRemainingPercent);
+        Assert(!merged.IsQuotaExhausted, "异账号窗口的在途 0% 日志不得覆盖当前账号已核验的可用额度");
     }
 
     private static void QuotaRequiresTheAccountWindow()

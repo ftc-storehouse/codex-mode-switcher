@@ -154,6 +154,12 @@ internal static class CodexAuthVault
 
             if (settings is not null && !string.IsNullOrWhiteSpace(slotKey))
             {
+                if (!string.IsNullOrWhiteSpace(settings.SelectedChatGptAccountKey)
+                    && !string.Equals(settings.SelectedChatGptAccountKey, slotKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    settings.LastAccountOrModeSwitchUtc = DateTime.UtcNow;
+                }
+
                 settings.SelectedChatGptAccountKey = slotKey;
                 settings.TrySave(appDataRootOverride);
             }
@@ -205,6 +211,11 @@ internal static class CodexAuthVault
             AtomicCopyFile(slotPath, backupPath);
             Directory.CreateDirectory(codexHome);
             AtomicCopyFile(slotPath, GetAuthJsonPath(codexHome));
+
+            if (!string.Equals(settings.SelectedChatGptAccountKey, accountKey, StringComparison.OrdinalIgnoreCase))
+            {
+                settings.LastAccountOrModeSwitchUtc = DateTime.UtcNow;
+            }
 
             settings.SelectedChatGptAccountKey = accountKey;
             settings.TrySave(appDataRootOverride);
@@ -355,6 +366,21 @@ internal static class CodexAuthVault
         {
             TrySyncBackupFile(authPath, backupPath);
             liveSlotKey = EnsureAccountSlotStored(authPath, appDataRootOverride);
+            if (settings is not null && !string.IsNullOrWhiteSpace(liveSlotKey))
+            {
+                if (!string.IsNullOrWhiteSpace(settings.SelectedChatGptAccountKey)
+                    && !string.Equals(settings.SelectedChatGptAccountKey, liveSlotKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    settings.SelectedChatGptAccountKey = liveSlotKey;
+                    settings.LastAccountOrModeSwitchUtc = DateTime.UtcNow;
+                    settings.TrySave(appDataRootOverride);
+                }
+                else if (string.IsNullOrWhiteSpace(settings.SelectedChatGptAccountKey))
+                {
+                    settings.SelectedChatGptAccountKey = liveSlotKey;
+                    settings.TrySave(appDataRootOverride);
+                }
+            }
         }
         else if (File.Exists(backupPath) && ParseAuthFile(backupPath).IsChatGptAuthenticated)
         {

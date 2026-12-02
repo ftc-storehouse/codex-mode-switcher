@@ -34,13 +34,14 @@ internal sealed class SwitcherTrayContext : ApplicationContext
     private readonly System.Windows.Forms.Timer _fallbackWindowTimer;
     private readonly System.Windows.Forms.Timer _statusPollTimer;
     private readonly System.Windows.Forms.Timer _rolloutDebounceTimer;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _dirtyRolloutPaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly CancellationTokenSource _cts = new();
     private FileSystemWatcher? _sessionsWatcher;
 
     private SwitcherPalette _palette = SwitcherPalette.Current();
     private SwitcherStatusReport? _status;
     private CodexHostWindow? _currentCodexWindow;
-    private DateTime _lastModeOrAccountSwitchUtc = DateTime.UtcNow.AddHours(-6);
+    private DateTime _lastModeOrAccountSwitchUtc;
     private DateTime _lastAutoFailoverUtc = DateTime.MinValue;
     private DateTime _lastLiveQuotaProbeUtc = DateTime.MinValue;
     private bool _isSwitching;
@@ -54,6 +55,7 @@ internal sealed class SwitcherTrayContext : ApplicationContext
         _codexHomeOverride = codexHomeOverride;
         _appDataOverride = appDataOverride;
         _settings = SwitcherSettings.Load(_appDataOverride);
+        _lastModeOrAccountSwitchUtc = _settings.LastAccountOrModeSwitchUtc ?? DateTime.UtcNow.AddHours(-6);
         _ = _badgeForm.Handle;
         _uiContext = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
 
@@ -301,11 +303,16 @@ internal sealed class SwitcherTrayContext : ApplicationContext
                 EnableRaisingEvents = true
             };
 
-            FileSystemEventHandler onChanged = (_, _) =>
+            FileSystemEventHandler onChanged = (_, e) =>
             {
                 if (Volatile.Read(ref _disposed) != 0)
                 {
                     return;
+                }
+
+                if (!string.IsNullOrWhiteSpace(e.FullPath))
+                {
+                    _dirtyRolloutPaths[e.FullPath] = 1;
                 }
 
                 _uiContext.Post(_ =>
@@ -342,18 +349,46 @@ internal sealed class SwitcherTrayContext : ApplicationContext
         }
 
         var codexHome = CodexConfigService.ResolveCodexHome(_codexHomeOverride);
-        var minEventUtc = _lastModeOrAccountSwitchUtc;
+        var minEventUtc = _settings.LastAccountOrModeSwitchUtc is { } persistedUtc && persistedUtc > _lastModeOrAccountSwitchUtc
+            ? persistedUtc
+            : _lastModeOrAccountSwitchUtc;
         var accountKey = _status?.Account.SelectedAccountKey ?? _settings.SelectedChatGptAccountKey;
-        var rolloutQuota = await Task.Run(() => CodexQuotaService.TryReadLatestQuotaFromRollouts(codexHome, minEventUtc));
+        var dirtySnapshot = _dirtyRolloutPaths.Keys.ToArray();
+        foreach (var k in dirtySnapshot)
+        {
+            _dirtyRolloutPaths.TryRemove(k, out _);
+        }
+
+        var rolloutQuota = await Task.Run(() => CodexQuotaService.TryReadLatestQuotaFromRollouts(codexHome, minEventUtc, dirtySnapshot));
         if (rolloutQuota is null || Volatile.Read(ref _disposed) != 0
-            || _isSwitching || minEventUtc != _lastModeOrAccountSwitchUtc
+            || _isSwitching || minEventUtc < _lastModeOrAccountSwitchUtc
             || accountKey != (_status?.Account.SelectedAccountKey ?? _settings.SelectedChatGptAccountKey))
         {
             return;
         }
 
+        // Always confirm rollout-observed 0% / exhaustion against OpenAI's authoritative live RPC
+        // before painting 0% or failing over, so stale/cross-account rollout lines can never falsely show 0%.
+        if (rolloutQuota.IsQuotaExhausted && !rolloutQuota.IsAuthoritativeLive)
+        {
+            if (_settings.AutoFailoverOnQuotaZero)
+            {
+                await TriggerAutoQuotaFailoverAsync(rolloutQuota);
+                return;
+            }
+
+            var liveVerify = await Task.Run(() => CodexQuotaService.ProbeLiveQuotaAsync(codexHome, _cts.Token));
+            if (liveVerify is not null)
+            {
+                _lastLiveQuotaProbeUtc = DateTime.UtcNow;
+                rolloutQuota = liveVerify;
+            }
+        }
+
         rolloutQuota = CodexQuotaService.UpdateCachedQuota(accountKey, rolloutQuota);
-        if (_status?.ActiveQuota?.SampledAtUtc >= rolloutQuota.SampledAtUtc)
+        if (_status?.ActiveQuota is { } currentQuota
+            && !rolloutQuota.IsAuthoritativeLive
+            && currentQuota.SampledAtUtc >= rolloutQuota.SampledAtUtc)
         {
             return;
         }
@@ -407,6 +442,8 @@ internal sealed class SwitcherTrayContext : ApplicationContext
             if (failover.Switched)
             {
                 _lastModeOrAccountSwitchUtc = DateTime.UtcNow;
+            _settings.LastAccountOrModeSwitchUtc = _lastModeOrAccountSwitchUtc;
+            _settings.TrySave(_appDataOverride);
                 _lastLiveQuotaProbeUtc = DateTime.UtcNow;
                 SyncUiFromStatus(failover.Message);
                 _trayIcon.ShowBalloonTip(4500, "账号额度受限 · 已自动切换", failover.Message, ToolTipIcon.Info);
@@ -697,11 +734,12 @@ internal sealed class SwitcherTrayContext : ApplicationContext
                 return;
             }
 
-            var cachedQuota = CodexQuotaService.GetCachedQuota(report.Account.SelectedAccountKey);
-            if (cachedQuota is not null
-                && (report.ActiveQuota is null || cachedQuota.SampledAtUtc > report.ActiveQuota.SampledAtUtc))
+            var mergedQuota = report.ActiveQuota is not null
+                ? CodexQuotaService.UpdateCachedQuota(report.Account.SelectedAccountKey, report.ActiveQuota)
+                : CodexQuotaService.GetCachedQuota(report.Account.SelectedAccountKey);
+            if (mergedQuota is not null && mergedQuota != report.ActiveQuota)
             {
-                report = report with { ActiveQuota = cachedQuota };
+                report = report with { ActiveQuota = mergedQuota };
             }
 
             _status = report;
@@ -805,6 +843,8 @@ internal sealed class SwitcherTrayContext : ApplicationContext
             if (result.Success)
             {
                 _lastModeOrAccountSwitchUtc = DateTime.UtcNow;
+            _settings.LastAccountOrModeSwitchUtc = _lastModeOrAccountSwitchUtc;
+            _settings.TrySave(_appDataOverride);
             }
 
             _status = result.UpdatedStatus;
@@ -969,6 +1009,8 @@ internal sealed class SwitcherTrayContext : ApplicationContext
             }
 
             _lastModeOrAccountSwitchUtc = DateTime.UtcNow;
+            _settings.LastAccountOrModeSwitchUtc = _lastModeOrAccountSwitchUtc;
+            _settings.TrySave(_appDataOverride);
             CodexDesktopController.StopCcSwitchProcesses();
             if (_settings.AutoRestartDesktop && CodexDesktopController.IsCodexDesktopRunning())
             {

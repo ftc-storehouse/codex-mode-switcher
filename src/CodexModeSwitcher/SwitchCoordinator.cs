@@ -80,17 +80,11 @@ internal static class SwitchCoordinator
             allowEmbeddedSeed: null,
             settings);
 
+        var effectiveMinRolloutUtc = minRolloutEventUtc ?? settings.LastAccountOrModeSwitchUtc;
         AccountQuotaSnapshot? activeQuota = CodexQuotaService.GetCachedQuota(account.SelectedAccountKey);
 
         if (config.ActiveMode == CodexModeKind.ChatGptAccount && account.IsLoggedIn)
         {
-            var rolloutQuota = CodexQuotaService.TryReadLatestQuotaFromRollouts(config.CodexHome, minRolloutEventUtc);
-            if (rolloutQuota is not null
-                && (activeQuota is null || rolloutQuota.SampledAtUtc >= activeQuota.SampledAtUtc))
-            {
-                activeQuota = CodexQuotaService.UpdateCachedQuota(account.SelectedAccountKey, rolloutQuota);
-            }
-
             if (probeQuotaLive)
             {
                 var liveQuota = await CodexQuotaService.ProbeLiveQuotaAsync(config.CodexHome, cancellationToken)
@@ -98,6 +92,15 @@ internal static class SwitchCoordinator
                 if (liveQuota is not null)
                 {
                     activeQuota = CodexQuotaService.UpdateCachedQuota(account.SelectedAccountKey, liveQuota);
+                }
+            }
+
+            if (!probeQuotaLive || activeQuota is null)
+            {
+                var rolloutQuota = CodexQuotaService.TryReadLatestQuotaFromRollouts(config.CodexHome, effectiveMinRolloutUtc);
+                if (rolloutQuota is not null)
+                {
+                    activeQuota = CodexQuotaService.UpdateCachedQuota(account.SelectedAccountKey, rolloutQuota);
                 }
             }
         }
@@ -187,17 +190,29 @@ internal static class SwitchCoordinator
             }
         }
 
-        activeQuota ??= CodexQuotaService.TryReadLatestQuotaFromRollouts(codexHome);
+        activeQuota ??= CodexQuotaService.TryReadLatestQuotaFromRollouts(codexHome, settings.LastAccountOrModeSwitchUtc);
 
         if (activeQuota is not null)
         {
-            CodexQuotaService.UpdateCachedQuota(account.SelectedAccountKey, activeQuota);
+            activeQuota = CodexQuotaService.UpdateCachedQuota(account.SelectedAccountKey, activeQuota);
         }
 
         if (activeQuota is null || !activeQuota.IsQuotaExhausted)
         {
-            var okStatus = await QueryStatusAsync(settings, codexHome, appDataOverride, probeNetwork: false, cancellationToken: cancellationToken)
+            var okStatus = await QueryStatusAsync(
+                    settings,
+                    codexHome,
+                    appDataOverride,
+                    probeNetwork: false,
+                    probeQuotaLive: false,
+                    minRolloutEventUtc: settings.LastAccountOrModeSwitchUtc,
+                    cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
+            if (activeQuota is not null)
+            {
+                okStatus = okStatus with { ActiveQuota = activeQuota };
+            }
+
             var message = activeQuota?.EffectiveFiveHourRemainingPercent is > 0
                 ? $"当前账号额度可用（{activeQuota.FormatDetailedSummary()}）。"
                 : "当前账号的 5h 额度未知。";
@@ -437,13 +452,17 @@ internal static class SwitchCoordinator
             CodexDesktopController.SyncLocalThreadProviders(codexHome, targetThreadProvider);
         }
 
+        var switchCompletedUtc = DateTime.UtcNow;
+        settings.LastAccountOrModeSwitchUtc = switchCompletedUtc;
+        settings.TrySave(appDataOverride);
+
         var updatedStatus = await QueryStatusAsync(
             settings,
             codexHome,
             appDataOverride,
             probeNetworkAfter,
             probeQuotaLive: false,
-            minRolloutEventUtc: DateTime.UtcNow).ConfigureAwait(false);
+            minRolloutEventUtc: switchCompletedUtc).ConfigureAwait(false);
 
         return new SwitchExecutionResult(
             true,

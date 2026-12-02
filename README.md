@@ -115,7 +115,7 @@ CodexModeSwitcher.exe --import-auth "C:\path\to\auth.json"
 # 1. 编译解决方案
 dotnet build CodexModeSwitcher.sln -c Release
 
-# 2. 运行全部 24 项隔离沙箱单元与集成测试（不会触碰本机真实 ~/.codex）
+# 2. 运行全部 29 项隔离沙箱单元与集成测试（不会触碰本机真实 ~/.codex）
 dotnet run --project tests\CodexModeSwitcher.Tests -c Release --no-build
 
 # 3. 发布单文件 EXE 并安装到 %LOCALAPPDATA%\Programs\CodexModeSwitcher

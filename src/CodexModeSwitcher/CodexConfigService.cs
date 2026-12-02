@@ -1410,6 +1410,49 @@ internal static class CodexConfigService
             return npmVendorExe;
         }
 
+        var flatNpmVendorExe = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "npm",
+            "node_modules",
+            "@openai",
+            "codex-win32-x64",
+            "vendor",
+            "x86_64-pc-windows-msvc",
+            "bin",
+            "codex.exe");
+        if (File.Exists(flatNpmVendorExe))
+        {
+            return flatNpmVendorExe;
+        }
+
+        // Check Windows Store AppModel package registry (works without elevation even when WindowsApps dir listing is denied)
+        try
+        {
+            using var pkgRoot = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
+                writable: false);
+            if (pkgRoot is not null)
+            {
+                foreach (var subName in pkgRoot.GetSubKeyNames()
+                             .Where(n => n.StartsWith("OpenAI.Codex_", StringComparison.OrdinalIgnoreCase))
+                             .OrderByDescending(n => n, StringComparer.OrdinalIgnoreCase))
+                {
+                    using var subKey = pkgRoot.OpenSubKey(subName, writable: false);
+                    if (subKey?.GetValue("PackageRootFolder") is string folder && !string.IsNullOrWhiteSpace(folder))
+                    {
+                        var candidate = Path.Combine(folder, "app", "resources", "codex.exe");
+                        if (File.Exists(candidate))
+                        {
+                            return candidate;
+                        }
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+
         // Also check Windows Store Codex Desktop bundled codex.exe if running or installed
         try
         {
